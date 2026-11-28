@@ -18,6 +18,7 @@ import ContextMenu from './components/ContextMenu.vue'
 import UiModal from './components/UiModal.vue'
 import Toasts from './components/Toasts.vue'
 import Icon from './components/Icon.vue'
+import ChangeStream from './components/ChangeStream.vue'
 
 import { useTheme } from './composables/useTheme.js'
 import { useToasts } from './composables/useToasts.js'
@@ -401,9 +402,12 @@ function goForward() {
   }
 }
 function refresh() {
+  // 刷新（F5 / 工具栏）同样把当前目录重扫了一遍：流水到此为止，与 applyWatchRefresh 保持一致
+  if (watchStream.value.length) clearWatchStream()
   loadPage({ force: false })
 }
 function forceRescan() {
+  if (watchStream.value.length) clearWatchStream()
   loadPage({ force: true })
 }
 async function cancelScan() {
@@ -428,6 +432,24 @@ const watchDir = ref('')
 /** 最近一轮待刷新的变更；null = 没有待处理提示 */
 const watchChanges = ref(null)
 let unlistenChanges = null
+
+/* ── 变更流水（dir-changes 的 changes 数组） ────────────────
+   事件只推"这一轮的新增/删除/修改/移动"，前端必须自己累积成一条时间线；
+   500 条上限是"能翻回最近一段历史"与"内存/渲染都不失控"之间的折中。 */
+const WATCH_STREAM_MAX = 500
+const watchStream = ref([])
+/** 流水是浮层：默认收起，展开不改变下方列表的布局 */
+const watchPanelOpen = ref(false)
+
+function clearWatchStream() {
+  watchStream.value = []
+  watchPanelOpen.value = false
+}
+
+/** 流水行的"打开位置"：ChangeStream 已经把"已删除条目退回父目录"算好再抛上来 */
+function openWatchChange(target) {
+  invoke('open_path', { path: target }).catch((e) => toasts.err('打开失败：' + formatError(e)))
+}
 
 /** 路径比较统一走"正斜杠 + 去尾斜杠 + 小写"：后端可能回大小写不同的写法 */
 const pathKey = (p) => normalizePath(p || '').replace(/\/+$/, '').toLowerCase()
@@ -462,6 +484,8 @@ async function startWatch() {
     watchOn.value = true
     watchDir.value = currentPath.value
     resetWatchChanges()
+    // 流水属于"这一次监听"：重新开启就是重新开始记，不带上一次会话的残留
+    clearWatchStream()
     toasts.ok('已开始监听当前目录（只提示变更，不会自动重扫）')
   } catch (e) {
     watchOn.value = false
@@ -477,6 +501,8 @@ async function stopWatch({ silent = false } = {}) {
   watchOn.value = false
   watchDir.value = ''
   resetWatchChanges()
+  // 关掉监听就没有事件源了：留着旧流水会让人以为还在收
+  clearWatchStream()
   try {
     await invoke('watch_stop')
   } catch (e) {
@@ -509,11 +535,34 @@ function onDirChanges(payload) {
     fallback: prev.fallback || !!ev.fallback,
     at: Number(ev.at) || Math.floor(Date.now() / 1000),
   }
+  // changes：这一轮的全部条目。累积成流水并封顶，否则监听开一整天，
+  // 数组会跟着事件数一起涨（每轮都可能是几百条，没人会去清理它）。
+  const list = Array.isArray(ev.changes) ? ev.changes : []
+  if (list.length) {
+    const evAt = Number(ev.at) || Math.floor(Date.now() / 1000)
+    const batch = list
+      .map((c) => ({
+        path: normalizePath(c?.path || ''),
+        kind: c?.kind === 'removed' || c?.kind === 'modified' || c?.kind === 'moved' ? c.kind : 'added',
+        from: c?.from ? normalizePath(c.from) : null,
+        at: Number(c?.at) || evAt,
+      }))
+      .filter((c) => !!c.path)
+    if (batch.length) {
+      // 最新在最上面：同一轮内仍按 at 降序（后端给的顺序不保证），再接在旧记录之前
+      watchStream.value = batch
+        .concat(watchStream.value)
+        .sort((a, b) => b.at - a.at)
+        .slice(0, WATCH_STREAM_MAX)
+    }
+  }
 }
 
-/** 用户点"刷新"才回顾一次：这里才是唯一的重扫入口 */
+/** 用户点"刷新"才回顾一次：这里才是唯一的重扫入口。
+ *  流水同时在此时清空：它记录的是"还没被这次重扫吸收"的变更，重扫之后就已经进结果了。 */
 function applyWatchRefresh() {
   resetWatchChanges()
+  clearWatchStream()
   loadPage()
 }
 
@@ -526,6 +575,8 @@ function dismissWatchChanges() {
 watch(
   () => pathKey(currentPath.value),
   (p) => {
+    // 切目录先清流水：不管监听开没开，旧目录的事件都不该继续显示在新目录下
+    if (watchStream.value.length) clearWatchStream()
     if (!watchOn.value) return
     if (watchDir.value && pathKey(watchDir.value) === p) return
     stopWatch({ silent: true })
@@ -892,6 +943,8 @@ function onKeydown(e) {
     // 旧实现把 inInput 判断放在整个 Escape 分支之后：在过滤框/路径输入框里按 Esc
     // 会直接落到下面的 cancelScan()，误取消正在进行的扫描。输入态下只让输入框失焦。
     if (inInput) { document.activeElement?.blur(); return }
+    // 流水浮层盖在主区域上：Esc 先收它，别让下面的"取消扫描"抢走
+    if (watchPanelOpen.value) { watchPanelOpen.value = false; return }
     if (loading.value) { cancelScan(); return }
     return
   }
@@ -1102,20 +1155,43 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       <div class="main-col">
         <!-- 监听变更提示条：后端只发事件、不重扫；是否回顾由用户点"刷新"决定。
              它挂在主区域顶部（表头位置），三种主视图都能看到。 -->
-        <div v-if="watchChanges" class="watch-strip">
+        <div v-if="watchChanges || watchStream.length" class="watch-strip">
           <span class="dot warn" />
-          <b>{{ watchChanges.fallback ? '可能有变更' : '目录有变更' }}</b>
-          <span v-if="watchChanges.added + watchChanges.removed + watchChanges.modified" class="mono">
+          <b>{{ watchChanges ? (watchChanges.fallback ? '可能有变更' : '目录有变更') : '监听流水' }}</b>
+          <span v-if="watchChanges && watchChanges.added + watchChanges.removed + watchChanges.modified" class="mono">
             新增 {{ watchChanges.added }} · 删除 {{ watchChanges.removed }} · 修改 {{ watchChanges.modified }}
           </span>
-          <span v-if="watchChanges.fallback" class="section-note">
+          <span v-if="watchChanges && watchChanges.fallback" class="section-note">
             有一轮变更只能判定"可能变了"（非管理员回退为 mtime 轮询）
           </span>
-          <span class="section-note">{{ watchAtLabel }}</span>
+          <span v-if="watchChanges && watchAtLabel" class="section-note">{{ watchAtLabel }}</span>
           <span class="spacer" />
-          <button class="btn" title="重新读取当前目录（只有点这里才会重扫）" @click="applyWatchRefresh">刷新</button>
-          <button class="btn ghost" title="只忽略这条提示，不重新扫描" @click="dismissWatchChanges">忽略</button>
+          <!-- 流水是浮层，这条入口常驻（忽略提示后也还能翻记录），但默认不展开、不占高度 -->
+          <button
+            v-if="watchStream.length"
+            class="btn ghost stream-btn"
+            :class="{ on: watchPanelOpen }"
+            :title="watchPanelOpen ? '收起变更流水（Esc）' : '展开变更流水：最近 ' + watchStream.length + ' 条'"
+            @click="watchPanelOpen = !watchPanelOpen"
+          >
+            <Icon name="diff" :size="12" /><span class="lbl">变更流水</span>
+            <span class="badge warn">{{ watchStream.length }}</span>
+          </button>
+          <button v-if="watchChanges" class="btn" title="重新读取当前目录（只有点这里才会重扫）" @click="applyWatchRefresh">刷新</button>
+          <button v-if="watchChanges" class="btn ghost" title="只忽略这条提示，不重新扫描" @click="dismissWatchChanges">忽略</button>
         </div>
+
+        <ChangeStream
+          :open="watchPanelOpen && watchStream.length > 0"
+          :changes="watchStream"
+          :dir="watchDir"
+          :max="WATCH_STREAM_MAX"
+          @close="watchPanelOpen = false"
+          @clear="clearWatchStream"
+          @open="openWatchChange"
+          @copy="copyText"
+          @navigate="navigate"
+        />
 
         <template v-if="mainView === 'files'">
           <SearchResults

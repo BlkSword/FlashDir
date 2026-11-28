@@ -110,8 +110,10 @@ kbd {
 .fd-col.tree { border-right: 1px solid var(--bd-0); background: var(--bg-1); }
 .fd-col.panel { border-left: 1px solid var(--bd-0); background: var(--bg-1); }
 /* 中间列：文件表 / 增长 / 可回收三种主视图共用一层容器，
-   监听提示条挂在最上面，切视图时它不需要跟着重挂。 */
-.main-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+   监听提示条挂在最上面，切视图时它不需要跟着重挂。
+   position:relative 是给"变更流水"浮层用的锚点：它盖在主区域之上，
+   而不是插进流里占一行——否则文件表会被挤掉一大段。 */
+.main-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .main-col > * { min-width: 0; }
 
 /* 监听变更提示条（主区域顶部 = 表头位置）：
@@ -129,6 +131,11 @@ kbd {
 .watch-strip .section-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .watch-strip .spacer { flex: 1 1 auto; min-width: 0; }
 .watch-strip .btn { height: 18px; padding: 0 7px; font-size: 11px; }
+/* 流水入口：按钮不参与压缩（否则窄窗口下先被压成一条缝），
+   压缩交给上面的说明文字——计数和操作永远点得到。 */
+.watch-strip .stream-btn { flex: 0 0 auto; }
+.watch-strip .stream-btn .badge { height: 15px; padding: 0 5px; font-size: 10px; }
+.watch-strip .stream-btn.on { background: var(--bg-4); color: var(--tx-0); }
 
 /* 窄窗口响应式：先收右栏、再收目录树，保证文件表始终是最后被压缩的（云桌面/竖屏/分屏）。
    断点内收掉的列用 display:none 而非 0 宽：0 宽列里塞得下 300px 的子面板时会溢出到列表上。 */
@@ -152,6 +159,8 @@ kbd {
   .toolbar .force-btn,
   .toolbar .browse-btn { display: none; }
   .statusbar .st.secondary { display: none; }
+  /* 监听条只保留"有变更/条数/按钮"：说明性文字先让位，流水入口本身不隐藏 */
+  .watch-strip .stream-btn .lbl { display: none; }
 }
 @media (max-width: 620px) {
   .fd-body { grid-template-columns: minmax(0, 1fr); }
