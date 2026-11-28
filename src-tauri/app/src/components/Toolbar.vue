@@ -1,54 +1,31 @@
 <script setup>
-import { computed, ref, nextTick } from 'vue'
 import Icon from './Icon.vue'
-import { formatSizeCompact } from '../utils/format.js'
 
+// 第 2 行：导航 · 扫描 · 过滤 · 视图 · 导出。
+// 面包屑搬到了第 1 行（和品牌、全盘搜索同一行），这里只留操作，不再重复渲染路径。
 const props = defineProps({
   path: { type: String, default: '' },
   loading: { type: Boolean, default: false },
   filter: { type: String, default: '' },
   hits: { type: Number, default: 0 },
-  totalItems: { type: Number, default: 0 },
-  totalSize: { type: Number, default: 0 },
   view: { type: String, default: 'list' },
   canBack: { type: Boolean, default: false },
   canForward: { type: Boolean, default: false },
   canUp: { type: Boolean, default: false },
+  /** 主视图（顶栏第 1 行的分段）：只有"文件"视图才有列表/热图这种显示方式 */
+  mainView: { type: String, default: 'files' },
+  /** 目录实时监听：开着才显示状态点，有待刷新变更时带上数字 */
+  watching: { type: Boolean, default: false },
+  watchBusy: { type: Boolean, default: false },
+  /** 待刷新的变更条数（fallback 时后端给不出计数，用 1 表示"有变更"） */
+  watchPending: { type: Number, default: 0 },
 })
 const emit = defineEmits([
-  'scan', 'force-scan', 'cancel-scan', 'refresh', 'navigate',
+  'scan', 'force-scan', 'cancel-scan', 'refresh',
   'update:filter', 'update:view', 'export', 'up', 'back', 'forward', 'search-global',
+  'toggle-watch',
 ])
 
-const editing = ref(false)
-const draft = ref('')
-const pathInput = ref(null)
-
-const segments = computed(() => {
-  const p = (props.path || '').replace(/\\/g, '/')
-  if (!p) return []
-  const parts = p.split('/').filter(Boolean)
-  const out = []
-  let acc = ''
-  parts.forEach((seg, i) => {
-    acc = i === 0 ? seg : `${acc}/${seg}`
-    out.push({ label: seg, path: acc, last: i === parts.length - 1 })
-  })
-  return out
-})
-
-const startEdit = async () => {
-  draft.value = props.path || ''
-  editing.value = true
-  await nextTick()
-  pathInput.value?.focus()
-  pathInput.value?.select()
-}
-const commitEdit = () => {
-  editing.value = false
-  const v = draft.value.trim()
-  if (v && v !== props.path) emit('scan', v)
-}
 const onFilterInput = (e) => emit('update:filter', e.target.value)
 
 /** 目录选择器：使用 Tauri 的 dialog 插件（withGlobalTauri 注入） */
@@ -80,39 +57,13 @@ const browse = async () => {
     <button v-else class="btn" :disabled="!path" title="走 USN 快路径刷新（F5）" @click="emit('refresh')">
       <Icon name="refresh" />刷新
     </button>
-    <button class="btn ghost" :disabled="loading || !path" title="忽略缓存强制全量重扫（Ctrl+Shift+R）" @click="emit('force-scan')">
+    <button class="btn ghost force-btn" :disabled="loading || !path" title="忽略缓存强制全量重扫（Ctrl+Shift+R）" @click="emit('force-scan')">
       <Icon name="zap" />强制
     </button>
-    <button class="btn ghost" title="选择要扫描的目录…" @click="browse">
+    <button class="btn ghost browse-btn" title="选择要扫描的目录…" @click="browse">
       <Icon name="folder-open" />浏览
     </button>
     <span class="sep" />
-
-    <div class="pathbar" title="双击可直接编辑路径">
-      <template v-if="!editing">
-        <template v-for="(s, i) in segments" :key="s.path">
-          <span class="caret" v-if="i">›</span>
-          <span class="crumb" :class="{ cur: s.last }" @click="emit('navigate', s.path)">{{ s.label }}</span>
-        </template>
-        <span v-if="!segments.length" class="crumb">未选择目录</span>
-        <span class="meta" @dblclick.stop="startEdit">
-          {{ totalItems.toLocaleString() }} 项 · {{ formatSizeCompact(totalSize) }}
-        </span>
-      </template>
-      <input
-        v-else
-        ref="pathInput"
-        v-model="draft"
-        class="mono"
-        style="flex:1;background:none;border:0;outline:none;color:var(--tx-0);font:12px var(--font-mono)"
-        @keydown.enter="commitEdit"
-        @keydown.esc="editing = false"
-        @blur="commitEdit"
-      />
-      <span v-if="!editing" class="crumb" title="编辑路径" style="padding:1px 3px" @click="startEdit">
-        <Icon name="pencil" :size="12" />
-      </span>
-    </div>
 
     <label
       class="filter-box"
@@ -121,24 +72,50 @@ const browse = async () => {
       <Icon name="filter" :size="13" />
       <input
         :value="filter"
-        placeholder="过滤当前目录（不递归）；回车搜全盘"
+        placeholder="过滤当前目录（Enter 搜全盘）"
         spellcheck="false"
         @input="onFilterInput"
         @keydown.enter.prevent="emit('search-global', filter)"
       />
       <span class="hits">
         <template v-if="filter">
-          <template v-if="hits > 0">{{ hits }} 命中（仅当前目录） · <kbd>Enter</kbd> 搜全盘</template>
-          <template v-else>当前目录无匹配 · <kbd>Enter</kbd> 搜全盘</template>
+          <template v-if="hits > 0">{{ hits }} 命中 · <kbd>Enter</kbd> 搜全盘</template>
+          <template v-else>无匹配 · <kbd>Enter</kbd> 搜全盘</template>
         </template>
       </span>
     </label>
 
-    <div class="seg">
+    <!-- 列表/热图只是"文件视图"内部的显示方式：热图不再与主视图平级，
+         切到增长/可回收时这一组整段消失，不占第 2 行的宽度。 -->
+    <div v-if="mainView === 'files'" class="seg" title="文件视图的显示方式">
       <button :class="{ on: view === 'list' }" title="列表视图" @click="emit('update:view', 'list')">列表</button>
       <button :class="{ on: view === 'map' }" title="热图视图" @click="emit('update:view', 'map')">热图</button>
     </div>
 
-    <button class="btn ghost" title="导出当前页为 CSV" @click="emit('export')"><Icon name="tray" />导出</button>
+    <button
+      class="btn ghost watch-btn"
+      :class="{ on: watching }"
+      :disabled="watchBusy || !path"
+      :title="watching
+        ? '正在监听当前目录的变更，点击关闭（不会自动重扫，变更在表头提示）'
+        : '监听当前目录的变更（只提示，不自动重扫）'"
+      @click="emit('toggle-watch')"
+    >
+      <span v-if="watchBusy" class="spinner" />
+      <span v-else class="dot" :class="watching ? 'live' : 'idle'" />
+      {{ watching ? '监听中' : '监听' }}
+      <span v-if="watchPending" class="badge warn">{{ watchPending }}</span>
+    </button>
+
+    <span class="spacer" />
+
+    <button class="btn ghost export-btn" title="导出当前页为 CSV" @click="emit('export')"><Icon name="tray" />导出</button>
   </div>
 </template>
+
+<style scoped>
+/* 监听是持续状态：用常驻的绿点 + 缓慢呼吸，和"扫描中"的高频闪烁区分开 */
+.watch-btn .dot.live { background: var(--ok); animation: fd-pulse 1.8s ease-in-out infinite; }
+.watch-btn.on { color: var(--tx-0); }
+.watch-btn .badge { height: 15px; font-size: 10px; }
+</style>

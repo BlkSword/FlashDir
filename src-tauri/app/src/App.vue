@@ -7,8 +7,9 @@ import TitleBar from './components/TitleBar.vue'
 import Toolbar from './components/Toolbar.vue'
 import DirTree from './components/DirTree.vue'
 import FileTable from './components/FileTable.vue'
-import Inspector from './components/Inspector.vue'
-import InsightDock from './components/InsightDock.vue'
+import GrowthView from './components/GrowthView.vue'
+import ReclaimView from './components/ReclaimView.vue'
+import RightPanel from './components/RightPanel.vue'
 import StatusBar from './components/StatusBar.vue'
 import Treemap from './components/Treemap.vue'
 import SearchResults from './components/SearchResults.vue'
@@ -21,7 +22,7 @@ import Icon from './components/Icon.vue'
 import { useTheme } from './composables/useTheme.js'
 import { useToasts } from './composables/useToasts.js'
 import { useGlobalSearch } from './composables/useGlobalSearch.js'
-import { formatSize, formatDateTime, formatError, getParentPath, normalizePath, accessTimeReliable } from './utils/format.js'
+import { formatSize, formatDateTime, formatRelative, formatError, getParentPath, normalizePath, accessTimeReliable } from './utils/format.js'
 import { searchGlobal } from './utils/globalSearchApi.js'
 
 /* ── 状态 ───────────────────────────────────────────────── */
@@ -41,12 +42,17 @@ const filter = ref('')
 const sortConfig = ref({ column: 'size', direction: 'desc' })
 const page = ref(1)
 const pageSize = ref(200)
+/** 文件视图内部的显示方式（list / map）：热图已降级到这里，不再与主视图平级 */
 const view = ref('list')
-const dockTab = ref('big')
+/** 主视图：files = 文件表，growth = 增长，reclaim = 可回收。
+ *  顶栏第 1 行的分段控制它；view 只描述"文件视图里怎么画"。 */
+const mainView = ref('files')
+/** 右栏当前标签：检查 / 大文件 / 增长 / 重复 / 快照 / 开发 */
+const panelTab = ref('insp')
 const selectedItem = ref(null)
 const treeVisible = ref(true)
-const inspVisible = ref(true)
-const dockVisible = ref(true)
+/** 右栏（六标签工作区）是否展开；折叠后列宽 0，列表占满 */
+const panelVisible = ref(true)
 const paletteOpen = ref(false)
 const diagnosticsOpen = ref(false)
 const diagnosticsText = ref('')
@@ -85,6 +91,11 @@ const SEARCH_PAGE = 1000
 /** 导出上限：避免一次性把几十万条塞进内存/CSV */
 const SEARCH_EXPORT_MAX = 50000
 
+/** 搜索请求序号：只接受"最新一次"请求的响应（写法同 CommandPalette.vue 的 seq）。
+ *  旧实现没有守卫：先搜 A 再搜 B 时，A 的慢响应回来会覆盖 B 的结果；
+ *  "加载更多"与会话中新的基础搜索交错时，旧查询的下一页还会被拼到新结果后面。 */
+let searchSeq = 0
+
 async function runGlobalSearch(q, { append = false } = {}) {
   const query = (q || '').trim()
   if (!query) {
@@ -92,19 +103,33 @@ async function runGlobalSearch(q, { append = false } = {}) {
     return
   }
   if (!append) {
+    // 搜索结果画在文件视图里：从增长/可回收发起全盘搜索时必须先切回去，
+    // 否则结果写进了 view 却没有任何区域渲染它。
+    mainView.value = 'files'
     view.value = 'search'
     searchQuery.value = query
     searchResults.value = []
     searchTotal.value = 0
     searchTruncated.value = false
   }
+  // 序号必须发请求前自增并留住：响应回来时才发现不是最新，整份丢弃
+  const my = ++searchSeq
+  // offset 固化在"发起时"：等响应回来再读 results.length，期间可能已被别的请求改写
   const offset = append ? searchResults.value.length : 0
-  if (append) searchLoadingMore.value = true
-  else searching.value = true
+  if (append) {
+    searchLoadingMore.value = true
+  } else {
+    // 新的基础搜索结果与在飞的"加载更多"无关：那条请求已被 seq 作废、不会再自己收尾，
+    // 这里顺手清掉它的 loading 标志，避免列表在"正在搜索"的同时还挂着分页 spinner
+    searchLoadingMore.value = false
+    searching.value = true
+  }
 
   const t0 = performance.now()
   try {
     const res = await searchGlobal(query, { limit: SEARCH_PAGE, offset })
+    // 过期响应连提示都不能弹：旧查询的"索引未就绪/无匹配"会盖掉新查询的结论
+    if (my !== searchSeq) return
     if (append) searchResults.value = searchResults.value.concat(res.results)
     else searchResults.value = res.results
     searchTotal.value = res.total
@@ -119,12 +144,16 @@ async function runGlobalSearch(q, { append = false } = {}) {
         + '索引是构建时的快照，新建的文件需重建索引或先扫描其所在目录')
     }
   } catch (e) {
+    if (my !== searchSeq) return
     const msg = formatError(e)
     toasts.err('搜索失败：' + msg)
     if (/索引|index/i.test(msg)) gs.ensureIndex().catch(() => {})
   } finally {
-    searching.value = false
-    searchLoadingMore.value = false
+    // 只有最新请求能收起 loading：否则旧请求结束会把新请求的"正在搜索"提前灭掉
+    if (my === searchSeq) {
+      searching.value = false
+      searchLoadingMore.value = false
+    }
   }
 }
 
@@ -186,8 +215,12 @@ const currentDrive = computed(() => {
   const m = (currentPath.value || '').match(/^([A-Za-z]):/)
   return m ? m[1].toUpperCase() : ''
 })
+/** 只有走 USN 增量校验过的结果才算"USN 已校验"。
+ *  'scan' 是全新全量扫描（管理员下的 MFT 直读也算这条）：它的缓存还没有已校验 USN，
+ *  刷新仍依赖 mtime，把 'scan' 算进来会让管理员+目录遍历也亮绿点、误导用户。 */
+const USN_VERIFIED_SOURCES = ['usn', 'usn-disk', 'usn-unchanged']
 const usnVerified = computed(() =>
-  mftAvailable.value && ['usn', 'usn-disk', 'scan'].includes(cacheSource.value)
+  mftAvailable.value && USN_VERIFIED_SOURCES.includes(cacheSource.value)
 )
 const parentTotal = computed(() => totalSize.value)
 const scopeLabel = computed(() => (currentDrive.value ? currentDrive.value + ': ' : ''))
@@ -261,8 +294,15 @@ async function refreshVolumes() {
 }
 
 /* ── 扫描 / 分页 ─────────────────────────────────────────── */
+/** 扫描请求序号：只接受最新一次请求的响应。快速导航 / 连点翻页 / 排序都会并发多次
+ *  scan_directory_paged，先发的慢请求若后到，会把旧目录的条目写进新目录的界面。 */
+let pageSeq = 0
+
 async function loadPage({ record = false, force = false } = {}) {
   if (!currentPath.value) return
+  const my = ++pageSeq
+  // 发起时的路径：响应回来时用它判断"这次的 items 属于哪个目录"
+  const requestedPath = normalizePath(currentPath.value)
   loading.value = true
   const t0 = performance.now()
   try {
@@ -276,6 +316,14 @@ async function loadPage({ record = false, force = false } = {}) {
       filter: filter.value.trim(),
       recordHistory: record,
     })
+    // 期间又发起了新的导航/翻页：本次结果对应旧目录或旧页码，整份丢弃
+    if (my !== pageSeq) return
+    // 后端把 path 规范化过（大小写、结尾斜杠、联接点/符号链接都可能与输入不同），
+    // items 属于这个真实路径：回填 currentPath，让列表/目录树/状态栏描述同一个目录。
+    const resPath = normalizePath(res.path || '')
+    if (resPath && resPath !== currentPath.value && normalizePath(currentPath.value) === requestedPath) {
+      currentPath.value = resPath
+    }
     items.value = res.items || []
     totalItems.value = res.totalItems || 0
     totalSize.value = res.totalSize || 0
@@ -287,11 +335,13 @@ async function loadPage({ record = false, force = false } = {}) {
     scanTime.value = parseFloat(((performance.now() - t0) / 1000).toFixed(2))
     if (!items.value.some((i) => i.path === selectedItem.value?.path)) selectedItem.value = null
   } catch (e) {
+    if (my !== pageSeq) return
     toasts.err('扫描失败：' + formatError(e))
     items.value = []
     totalItems.value = 0
   } finally {
-    loading.value = false
+    // 同上：旧请求不得收起新请求的 loading
+    if (my === pageSeq) loading.value = false
   }
 }
 
@@ -313,8 +363,20 @@ async function scanPath(path, { force = false, record = true } = {}) {
   await loadPage({ record, force })
   refreshVolumes()
   loadSnapshotCount()
-  // 全局索引增量追加放后台
-  invoke('global_search_add_scan_from_cache', { path: p }).catch(() => {})
+  addScanToIndex(p, { force })
+}
+
+/** 全局索引的增量追加（后台 fire-and-forget）。
+ *  每次追加都要把该目录整份条目 upsert 进索引：快速导航 A→B→A 时同一目录的上一次
+ *  追加往往还在飞（大目录尤其慢），再排一遍纯属重复写。只去重"在飞中"的同一路径，
+ *  不影响之后的新追加；强制重扫说明数据可能变了，必须放行。 */
+const indexAddInFlight = new Set()
+function addScanToIndex(path, { force = false } = {}) {
+  if (!path || (!force && indexAddInFlight.has(path))) return
+  indexAddInFlight.add(path)
+  invoke('global_search_add_scan_from_cache', { path })
+    .catch(() => {}) // 内存缓存已被淘汰 / 索引未就绪：少一次增量，不影响界面
+    .finally(() => indexAddInFlight.delete(path))
 }
 
 function navigate(path) {
@@ -352,6 +414,124 @@ async function cancelScan() {
     toasts.err('取消失败：' + formatError(e))
   }
 }
+
+/* ── 目录实时监听 ─────────────────────────────────────────
+   后端契约：invoke('watch_start', { path, intervalSecs }) / invoke('watch_stop')，
+   事件 'dir-changes' → { path, added, removed, modified, at, fallback }。
+   设计的核心约束：事件只用来"提示"，绝不自动重扫——大目录上每次重扫都是几十万条
+   IPC，盯目录变化时最贵的动作恰恰是这个。 */
+const WATCH_INTERVAL_SECS = 3
+const watchOn = ref(false)
+const watchBusy = ref(false)
+/** 正在监听的目录（后端给的事件可能来自上一个目录，必须按它过滤） */
+const watchDir = ref('')
+/** 最近一轮待刷新的变更；null = 没有待处理提示 */
+const watchChanges = ref(null)
+let unlistenChanges = null
+
+/** 路径比较统一走"正斜杠 + 去尾斜杠 + 小写"：后端可能回大小写不同的写法 */
+const pathKey = (p) => normalizePath(p || '').replace(/\/+$/, '').toLowerCase()
+
+const watchPending = computed(() => {
+  const c = watchChanges.value
+  if (!c) return 0
+  // 累计计数可能为 0 而 fallback=true（后端那一轮只知道"可能变了"）：用 1 表示"有"
+  return c.added + c.removed + c.modified || (c.fallback ? 1 : 0)
+})
+
+const watchAtLabel = computed(() => {
+  const at = watchChanges.value?.at
+  if (!at) return ''
+  // at 可能是秒也可能是毫秒：按数量级判断，避免显示成 1970 年
+  return formatRelative(at > 10_000_000_000 ? Math.floor(at / 1000) : at)
+})
+
+function resetWatchChanges() {
+  watchChanges.value = null
+}
+
+async function startWatch() {
+  if (!currentPath.value) {
+    toasts.warn('请先扫描一个目录再开启监听')
+    return
+  }
+  if (watchBusy.value || watchOn.value) return
+  watchBusy.value = true
+  try {
+    await invoke('watch_start', { path: currentPath.value, intervalSecs: WATCH_INTERVAL_SECS })
+    watchOn.value = true
+    watchDir.value = currentPath.value
+    resetWatchChanges()
+    toasts.ok('已开始监听当前目录（只提示变更，不会自动重扫）')
+  } catch (e) {
+    watchOn.value = false
+    watchDir.value = ''
+    toasts.err('开启监听失败：' + formatError(e))
+  } finally {
+    watchBusy.value = false
+  }
+}
+
+async function stopWatch({ silent = false } = {}) {
+  if (!watchOn.value) return
+  watchOn.value = false
+  watchDir.value = ''
+  resetWatchChanges()
+  try {
+    await invoke('watch_stop')
+  } catch (e) {
+    // 关闭失败要能看见：否则后端 daemon 还在跑，用户以为已经停了
+    if (!silent) toasts.err('关闭监听失败：' + formatError(e))
+  }
+}
+
+function toggleWatch() {
+  if (watchBusy.value) return
+  if (watchOn.value) stopWatch()
+  else startWatch()
+}
+
+/** 收到变更只更新角标，不触发任何扫描。
+ *  后端每一轮只推"这一轮的增量"（计数是 USN 记录条数），所以必须累加：
+ *  否则用户隔几轮才看一次，就只剩最后一轮的几条，"待刷新"的规模被严重低估。 */
+function onDirChanges(payload) {
+  if (!watchOn.value) return
+  const ev = payload || {}
+  const evPath = pathKey(ev.path)
+  // 切目录后后端可能还有一轮在飞的旧事件：按监听目录过滤掉
+  if (evPath && watchDir.value && evPath !== pathKey(watchDir.value)) return
+  const prev = watchChanges.value || { added: 0, removed: 0, modified: 0, fallback: false, at: 0 }
+  watchChanges.value = {
+    added: prev.added + (Number(ev.added) || 0),
+    removed: prev.removed + (Number(ev.removed) || 0),
+    modified: prev.modified + (Number(ev.modified) || 0),
+    // 只要有一轮是"只知道可能变了"，这个提示就必须保留到刷新为止
+    fallback: prev.fallback || !!ev.fallback,
+    at: Number(ev.at) || Math.floor(Date.now() / 1000),
+  }
+}
+
+/** 用户点"刷新"才回顾一次：这里才是唯一的重扫入口 */
+function applyWatchRefresh() {
+  resetWatchChanges()
+  loadPage()
+}
+
+/** 忽略提示：只清角标，不重扫（用户可能正在别处操作） */
+function dismissWatchChanges() {
+  resetWatchChanges()
+}
+
+/** 切目录/离开目录时关掉监听：后端是按单个路径监听的，留着只会收到上一个目录的事件 */
+watch(
+  () => pathKey(currentPath.value),
+  (p) => {
+    if (!watchOn.value) return
+    if (watchDir.value && pathKey(watchDir.value) === p) return
+    stopWatch({ silent: true })
+    toasts.info('目录已切换，监听已关闭')
+  }
+)
 
 /* ── 排序 / 过滤 ─────────────────────────────────────────── */
 function onSort(column) {
@@ -400,6 +580,7 @@ function searchHereInDir(path) {
   if (!name) return
   const parent = getParentPath(p)
   filter.value = `dir:${name}`
+  mainView.value = 'files'
   view.value = 'list'
   if (parent && parent !== currentPath.value) scanPath(parent)
   else {
@@ -474,7 +655,7 @@ function onContextPick(id) {
   else if (id === 'copyName') copyText(item.name)
   else if (id === 'searchHere') searchHereInDir(item.path)
   else if (id === 'globalSearch') { paletteSeed.value = item.name; paletteOpen.value = true }
-  else if (id === 'dupes') { dockTab.value = 'dupes'; dockVisible.value = true }
+  else if (id === 'dupes') { panelTab.value = 'dupes'; panelVisible.value = true }
   else if (id === 'snapshot') saveSnapshot(currentPath.value)
 }
 
@@ -643,7 +824,11 @@ const commands = computed(() => [
   { id: 'snapshot', label: '保存当前目录快照', icon: 'clock', keywords: 'snapshot save' },
   { id: 'dupes', label: '重复文件检测', icon: 'dupes', keywords: 'duplicate same' },
   { id: 'dev', label: '开发缓存分析', icon: 'dev', keywords: 'node_modules target cache' },
-  { id: 'map', label: '切换主视图：热图', icon: 'grid', keywords: 'treemap map' },
+  { id: 'view-files', label: '主视图：文件', icon: 'folder', keywords: 'view files 文件' },
+  { id: 'view-growth', label: '主视图：增长', icon: 'up', keywords: 'view growth 增长' },
+  { id: 'view-reclaim', label: '主视图：可回收', icon: 'tray', keywords: 'view reclaim 可回收 清理' },
+  { id: 'map', label: '文件视图：切换列表 / 热图', icon: 'grid', keywords: 'treemap map 热图' },
+  { id: 'watch', label: '开启 / 关闭当前目录的实时监听', icon: 'refresh', keywords: 'watch monitor live 监听' },
   { id: 'export', label: '导出当前页 CSV', icon: 'tray', keywords: 'export csv' },
   { id: 'theme', label: '切换主题（跟随系统 / 深色 / 浅色）', icon: 'sun', keywords: 'theme dark light' },
   { id: 'diagnostics', label: '运行诊断', icon: 'info', keywords: 'diagnostics debug' },
@@ -663,9 +848,18 @@ function runCommand(id) {
     'search-global': () => runGlobalSearch(filter.value),
         'index-sync': () => syncIndexNow(),
     snapshot: () => saveSnapshot(currentPath.value),
-    dupes: () => { dockTab.value = 'dupes'; dockVisible.value = true },
-    dev: () => { dockTab.value = 'dev'; dockVisible.value = true },
-    map: () => { view.value = view.value === 'map' ? 'list' : 'map' },
+    dupes: () => { panelTab.value = 'dupes'; panelVisible.value = true },
+    dev: () => { panelTab.value = 'dev'; panelVisible.value = true },
+    'view-files': () => { mainView.value = 'files' },
+    'view-growth': () => { mainView.value = 'growth' },
+    'view-reclaim': () => { mainView.value = 'reclaim' },
+    // 热图是文件视图内部的显示方式：从别的主视图按它，先切回文件视图再切热图，
+    // 否则命令"跑成功"但屏幕上什么都没变。
+    map: () => {
+      mainView.value = 'files'
+      view.value = view.value === 'map' ? 'list' : 'map'
+    },
+    watch: () => toggleWatch(),
     export: () => exportCsv(),
     theme: () => cycleTheme(),
     diagnostics: () => showDiagnostics(),
@@ -678,17 +872,22 @@ function runCommand(id) {
 }
 
 /* ── 键盘 ───────────────────────────────────────────────── */
-const dockTabs = ['big', 'growth', 'dupes', 'snapshot', 'dev']
+const panelTabs = ['insp', 'big', 'growth', 'dupes', 'snapshot', 'dev']
 function onKeydown(e) {
   const mod = e.ctrlKey || e.metaKey
   const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
 
   if (mod && (e.key === 'k' || e.key === 'K')) { e.preventDefault(); paletteOpen.value = true; return }
   if (e.key === 'Escape') {
-    // 浮层关闭优先级最高，保持原有顺序不变
+    // 浮层关闭优先级最高：命令面板可以叠在任意模态之上（Ctrl+K），所以排最前；
+    // 其后是 UiModal 模态，最后才是右键菜单。
     if (paletteOpen.value) { closePalette(); return }
     if (diagnosticsOpen.value) { diagnosticsOpen.value = false; return }
     if (aboutOpen.value) { aboutOpen.value = false; return }
+    // 设置 / MCP 配置同样是 UiModal（标题栏按钮写着"关闭（Esc）"）。漏掉这两个分支时，
+    // Esc 会落到下面的输入框失焦 / 取消扫描分支上，模态看起来"关不掉"。
+    if (settingsOpen.value) { settingsOpen.value = false; return }
+    if (mcpConfigOpen.value) { mcpConfigOpen.value = false; return }
     if (ctx.open) { ctx.open = false; return }
     // 旧实现把 inInput 判断放在整个 Escape 分支之后：在过滤框/路径输入框里按 Esc
     // 会直接落到下面的 cancelScan()，误取消正在进行的扫描。输入态下只让输入框失焦。
@@ -705,13 +904,16 @@ function onKeydown(e) {
     document.querySelector('.filter-box input')?.focus()
     return
   }
-  if (mod && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); treeVisible.value = !treeVisible.value; return }
-  if (mod && (e.key === 'j' || e.key === 'J')) { e.preventDefault(); dockVisible.value = !dockVisible.value; return }
-  if (mod && (e.key === 'i' || e.key === 'I')) { e.preventDefault(); inspVisible.value = !inspVisible.value; return }
-  if (mod && /^[1-5]$/.test(e.key)) {
+  // Ctrl+B 收右栏（原洞察坞的位置由右栏接管），Ctrl+J 收目录树：洞察坞没了以后，
+  // 这两个键是唯一还能一键腾出横向空间的入口。
+  if (mod && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); panelVisible.value = !panelVisible.value; return }
+  if (mod && (e.key === 'j' || e.key === 'J')) { e.preventDefault(); treeVisible.value = !treeVisible.value; return }
+  // Ctrl+I 直取"检查"标签：旧习惯是按它看选中项详情，标签多了以后不该再靠翻
+  if (mod && (e.key === 'i' || e.key === 'I')) { e.preventDefault(); panelVisible.value = true; panelTab.value = 'insp'; return }
+  if (mod && /^[1-6]$/.test(e.key)) {
     e.preventDefault()
-    dockVisible.value = true
-    dockTab.value = dockTabs[Number(e.key) - 1]
+    panelVisible.value = true
+    panelTab.value = panelTabs[Number(e.key) - 1]
   }
 }
 
@@ -754,6 +956,12 @@ onMounted(async () => {
     // 非 Tauri 环境或事件系统异常：不影响其余初始化
     unlistenPhase = null
   }
+  try {
+    // 订阅一次即可：事件是否生效由 watchOn 决定，避免每次开关都重建订阅
+    unlistenChanges = await listen('dir-changes', (ev) => onDirChanges(ev.payload))
+  } catch (e) {
+    unlistenChanges = null // 非 Tauri 环境：监听开关点了会走 invoke 报错，界面不额外崩
+  }
   refreshVolumes()
   loadHistory()
   loadMcpStatus()
@@ -771,6 +979,15 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', onVisibilityChange)
   document.removeEventListener('keydown', onKeydown)
   if (unlistenPhase) unlistenPhase()
+  if (unlistenChanges) {
+    unlistenChanges()
+    unlistenChanges = null
+  }
+  // 卸载后进程里可能还留着 watch daemon：显式收尾，别让监听泄漏到下一次启动
+  if (watchOn.value) {
+    watchOn.value = false
+    invoke('watch_stop').catch(() => {})
+  }
 })
 
 watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
@@ -808,7 +1025,6 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
     <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.5l6 11H2z"/><path d="M8 6.5v3.5M8 11.6v.4"/></symbol>
     <symbol id="i-tree" viewBox="0 0 16 16"><path d="M3 3h5M3 3v9h5M6 7.5h4M6 12h4"/></symbol>
     <symbol id="i-panel" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10"/><path d="M10 3v10"/></symbol>
-    <symbol id="i-dock" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10"/><path d="M2 9.5h12"/></symbol>
     <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/></symbol>
     <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13 10.5A5.5 5.5 0 0 1 5.5 3a5.5 5.5 0 1 0 7.5 7.5z"/></symbol>
     <symbol id="i-auto" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 2v12"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor" stroke="none"/></symbol>
@@ -817,21 +1033,22 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
     <symbol id="i-grip" viewBox="0 0 16 16"><path d="M3 6h10M3 10h10"/></symbol>
   </svg>
 
-  <div class="fd-app" :class="{ 'no-dock': !dockVisible }">
+  <div class="fd-app">
     <TitleBar
-      :volumes="volumes"
-      :current-drive="currentDrive"
+      :path="currentPath"
+      :total-items="totalItems"
       :theme="themeMode"
       :tree-visible="treeVisible"
-      :insp-visible="inspVisible"
-      :dock-visible="dockVisible"
-      @pick-volume="navigate($event.letter + ':/')"
+      :panel-visible="panelVisible"
+      @navigate="navigate"
+      @scan="scanPath($event)"
       @command="paletteOpen = true"
       @cycle-theme="cycleTheme"
       @toggle-tree="treeVisible = !treeVisible"
-      @toggle-insp="inspVisible = !inspVisible"
-      @toggle-dock="dockVisible = !dockVisible"
+      @toggle-panel="panelVisible = !panelVisible"
       @settings="openSettings"
+      :main-view="mainView"
+      @update:main-view="mainView = $event"
     />
 
     <Toolbar
@@ -839,9 +1056,11 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       :loading="loading"
       :filter="filter"
       :hits="totalItems"
-      :total-items="totalItems"
-      :total-size="totalSize"
       :view="view"
+      :main-view="mainView"
+      :watching="watchOn"
+      :watch-busy="watchBusy"
+      :watch-pending="watchPending"
       :can-back="navIndex > 0"
       :can-forward="navIndex < navStack.length - 1"
       :can-up="!!currentPath && getParentPath(currentPath) !== currentPath"
@@ -849,7 +1068,6 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       @force-scan="forceRescan"
       @cancel-scan="cancelScan"
       @refresh="refresh"
-      @navigate="navigate"
       @update:filter="onFilterInput"
       @update:view="view = $event === 'search' ? 'list' : $event"
       @export="exportCsv"
@@ -857,6 +1075,7 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       @up="goUp"
       @back="goBack"
       @forward="goForward"
+      @toggle-watch="toggleWatch"
     />
 
     <div v-if="loading && (scanPhase.message || scanPhase.phase)" class="scan-strip">
@@ -868,67 +1087,107 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       <button class="btn ghost" style="height:18px" @click="cancelScan">取消</button>
     </div>
 
-    <div class="fd-body" :class="{ 'tree-collapsed': !treeVisible, 'insp-collapsed': !inspVisible }">
+    <div class="fd-body" :class="{ 'tree-collapsed': !treeVisible, 'panel-collapsed': !panelVisible }">
       <DirTree
         v-if="treeVisible"
         :root-path="currentPath"
         :selected-path="currentPath"
         :volumes="volumes"
         :history="history"
+        :current-drive="currentDrive"
         @navigate="navigate"
         @error="toasts.err($event)"
       />
 
-      <SearchResults
-        v-if="view === 'search'"
-        :query="searchQuery"
-        :results="searchResults"
-        :total="searchTotal"
-        :truncated="searchTruncated"
-        :loading="searching"
-        :loading-more="searchLoadingMore"
-        :exporting="searchExporting"
-        :elapsed-ms="searchElapsed"
-        :index-count="gs.indexMeta.value ? (gs.indexMeta.value.fileCount || 0) + (gs.indexMeta.value.dirCount || 0) : 0"
-        :index-partial="!!gs.indexMeta.value?.partial"
-        :scope="scopeLabel"
-        @open="openSearchResult"
-        @navigate="navigate"
-        @back="view = 'list'"
-        @retry="runGlobalSearch(searchQuery)"
-        @context="openContext"
-        @more="loadMoreSearch"
-        @export-all="exportSearchCsv"
-      />
+      <div class="main-col">
+        <!-- 监听变更提示条：后端只发事件、不重扫；是否回顾由用户点"刷新"决定。
+             它挂在主区域顶部（表头位置），三种主视图都能看到。 -->
+        <div v-if="watchChanges" class="watch-strip">
+          <span class="dot warn" />
+          <b>{{ watchChanges.fallback ? '可能有变更' : '目录有变更' }}</b>
+          <span v-if="watchChanges.added + watchChanges.removed + watchChanges.modified" class="mono">
+            新增 {{ watchChanges.added }} · 删除 {{ watchChanges.removed }} · 修改 {{ watchChanges.modified }}
+          </span>
+          <span v-if="watchChanges.fallback" class="section-note">
+            有一轮变更只能判定"可能变了"（非管理员回退为 mtime 轮询）
+          </span>
+          <span class="section-note">{{ watchAtLabel }}</span>
+          <span class="spacer" />
+          <button class="btn" title="重新读取当前目录（只有点这里才会重扫）" @click="applyWatchRefresh">刷新</button>
+          <button class="btn ghost" title="只忽略这条提示，不重新扫描" @click="dismissWatchChanges">忽略</button>
+        </div>
 
-      <FileTable
-        v-else-if="view === 'list'"
-        :items="items"
-        :total-size="totalSize"
-        :parent-total="parentTotal"
-        :total-items="totalItems"
-        :loading="loading"
-        :mft-available="mftAvailable"
-        :sort-config="sortConfig"
-        :page="page"
-        :page-size="pageSize"
-        :filter="filter"
-        :selected-path="selectedItem?.path || ''"
-        @sort="onSort"
-        @select="selectedItem = $event"
-        @open="openItem"
-        @context="openContext"
-        @page-change="changePage"
-        @page-size-change="changePageSize"
-        @up="goUp"
-      />
+        <template v-if="mainView === 'files'">
+          <SearchResults
+            v-if="view === 'search'"
+            :query="searchQuery"
+            :results="searchResults"
+            :total="searchTotal"
+            :truncated="searchTruncated"
+            :loading="searching"
+            :loading-more="searchLoadingMore"
+            :exporting="searchExporting"
+            :elapsed-ms="searchElapsed"
+            :index-count="gs.indexMeta.value ? (gs.indexMeta.value.fileCount || 0) + (gs.indexMeta.value.dirCount || 0) : 0"
+            :index-partial="!!gs.indexMeta.value?.partial"
+            :scope="scopeLabel"
+            @open="openSearchResult"
+            @navigate="navigate"
+            @back="view = 'list'"
+            @retry="runGlobalSearch(searchQuery)"
+            @context="openContext"
+            @more="loadMoreSearch"
+            @export-all="exportSearchCsv"
+          />
 
-      <div v-else class="table-wrap" style="padding:10px;overflow:auto">
-        <Treemap :items="items" :total="totalSize" @navigate="navigate" />
+          <FileTable
+            v-else-if="view === 'list'"
+            :items="items"
+            :total-size="totalSize"
+            :parent-total="parentTotal"
+            :total-items="totalItems"
+            :loading="loading"
+            :mft-available="mftAvailable"
+            :sort-config="sortConfig"
+            :page="page"
+            :page-size="pageSize"
+            :filter="filter"
+            :selected-path="selectedItem?.path || ''"
+            @sort="onSort"
+            @select="selectedItem = $event"
+            @open="openItem"
+            @context="openContext"
+            @page-change="changePage"
+            @page-size-change="changePageSize"
+            @up="goUp"
+          />
+
+          <!-- 热图只是文件视图内部的显示方式，主视图仍然是"文件" -->
+          <div v-else class="table-wrap" style="padding:10px;overflow:auto">
+            <Treemap :items="items" :total="totalSize" @navigate="navigate" />
+          </div>
+        </template>
+
+        <GrowthView
+          v-else-if="mainView === 'growth'"
+          :current-path="currentPath"
+          :total-size="totalSize"
+          :item-count="totalItems"
+          @refresh="loadPage"
+          @navigate="navigate"
+        />
+
+        <ReclaimView
+          v-else
+          :current-path="currentPath"
+          :items="items"
+          :total-size="totalSize"
+        />
       </div>
 
-      <Inspector
-        v-if="inspVisible"
+      <RightPanel
+        v-if="panelVisible"
+        :tab="panelTab"
         :item="selectedItem"
         :parent-path="currentPath"
         :parent-total="parentTotal"
@@ -937,25 +1196,18 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
         :cache-source="cacheSource"
         :mft-available="mftAvailable"
         :snapshot-count="snapshotCount"
+        :items="items"
+        :total-size="totalSize"
+        :current-path="currentPath"
+        @update:tab="panelTab = $event"
         @open="openItem"
         @copy="copyText"
         @search-here="searchHere"
-        @duplicates="dockTab = 'dupes'; dockVisible = true"
+        @duplicates="panelTab = 'dupes'; panelVisible = true"
         @snapshot="saveSnapshot"
+        @refresh="loadPage"
       />
     </div>
-
-    <InsightDock
-      v-if="dockVisible"
-      :tab="dockTab"
-      :items="items"
-      :top-files="topFiles"
-      :total-size="totalSize"
-      :current-path="currentPath"
-      @update:tab="dockTab = $event"
-      @open="openItem"
-      @refresh="loadPage"
-    />
 
     <StatusBar
       :path="currentPath"
@@ -1016,8 +1268,8 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
             <kbd>Ctrl</kbd>+<kbd>F</kbd> 过滤 ·
             <kbd>F5</kbd> 增量刷新 ·
             <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> 强制全量 ·
-            <kbd>Ctrl</kbd>+<kbd>B</kbd>/<kbd>J</kbd>/<kbd>I</kbd> 面板开关 ·
-            <kbd>Ctrl</kbd>+<kbd>1..5</kbd> 洞察标签
+            <kbd>Ctrl</kbd>+<kbd>B</kbd> 右栏 · <kbd>Ctrl</kbd>+<kbd>J</kbd> 目录树 · <kbd>Ctrl</kbd>+<kbd>I</kbd> 检查 ·
+            <kbd>Ctrl</kbd>+<kbd>1..6</kbd> 右栏标签
           </div>
         </div>
       </div>

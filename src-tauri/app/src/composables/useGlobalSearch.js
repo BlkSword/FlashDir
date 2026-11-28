@@ -63,7 +63,7 @@ function startPolling(intervalMs = 1000) {
   pollTimer = setInterval(() => {
     if (!isVisible()) return
     fetchStatus()
-  }, 1000)
+  }, intervalMs) // 旧实现硬编码 1000：IDLE_POLL_MS（3s）从未生效，idle 也按 1s 空转 IPC
 }
 
 /** 是否运行在 Tauri 容器内（纯浏览器/预览环境下不调用 IPC，避免模块加载期抛错导致界面空白） */
@@ -95,35 +95,39 @@ async function fetchStatus() {
   }
 }
 
-function ensureListener() {
+async function ensureListener() {
   if (listenStarted || !hasTauri()) return
   listenStarted = true
   try {
-    listen('global-search-progress', (event) => {
-    state.progress = event.payload
-    if (event.payload?.phase === 'done') {
-      stopPolling()
-      fetchStatus()
-    } else if (event.payload?.phase === 'loading-persisted') {
-      state.index = { kind: 'loading', data: { drive: '索引缓存', scanned: 0 } }
-      idlePollCount = 0
-      startPolling(1000)
-    } else {
-      state.index = {
-        kind: 'loading',
-        data: { drive: event.payload?.drive || '', scanned: event.payload?.scanned || 0 }
+    // 必须 await：listen() 返回 Promise，旧实现只是"创建"了它。订阅失败时 rejection
+    // 落在 try/catch 之外，成为 unhandled rejection（生产构建里会冒出底栏红条）。
+    await listen('global-search-progress', (event) => {
+      state.progress = event.payload
+      if (event.payload?.phase === 'done') {
+        stopPolling()
+        fetchStatus()
+      } else if (event.payload?.phase === 'loading-persisted') {
+        state.index = { kind: 'loading', data: { drive: '索引缓存', scanned: 0 } }
+        idlePollCount = 0
+        startPolling(1000)
+      } else {
+        state.index = {
+          kind: 'loading',
+          data: { drive: event.payload?.drive || '', scanned: event.payload?.scanned || 0 }
+        }
+        idlePollCount = 0
+        startPolling(1000)
       }
-      idlePollCount = 0
-      startPolling(1000)
-    }
     })
   } catch (e) {
-    // 事件订阅失败不应影响界面：状态保持未加载，搜索时再按需重试
+    // 事件订阅失败不应影响界面：状态保持未加载；放开标志，之后再调用还能重试
+    listenStarted = false
     console.warn('[GlobalIndex] 事件订阅失败:', e)
   }
 }
 
-// 模块加载即启动监听（原 App.vue onMounted 行为），并拉取一次当前状态
+// 模块加载即启动监听（原 App.vue onMounted 行为），并拉取一次当前状态。
+// ensureListener 内部已 await 并捕获订阅失败，这里不会留下未处理的 rejection。
 ensureListener()
 bindVisibility()
 fetchStatus()

@@ -9,10 +9,9 @@
   --font-mono: "Cascadia Mono", Consolas, "JetBrains Mono", ui-monospace, monospace;
   --r: 3px;
   --h-row: 23px;
-  --titlebar-h: 32px;
-  --toolbar-h: 38px;
+  --top-h: 40px;
+  --bar2-h: 36px;
   --status-h: 24px;
-  --dock-h: 196px;
   --transition: 120ms ease;
 
   /* 深色令牌（默认值）必须挂在 :root，而不是只挂 html[data-theme="dark"]。
@@ -91,7 +90,6 @@ kbd {
   overflow: hidden;
   background: var(--bg-1);
 }
-.fd-app.no-dock { --dock-h: 0px; }
 /* 固定高度的横条 */
 .titlebar,
 .toolbar,
@@ -103,59 +101,93 @@ kbd {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--tree-w, 236px) minmax(0, 1fr) var(--insp-w, 272px);
+  grid-template-columns: var(--tree-w, 236px) minmax(0, 1fr) var(--panel-w, 300px);
   background: var(--bg-2);
 }
 .fd-body.tree-collapsed { --tree-w: 0px; }
-.fd-body.insp-collapsed { --insp-w: 0px; }
+.fd-body.panel-collapsed { --panel-w: 0px; }
 .fd-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .fd-col.tree { border-right: 1px solid var(--bd-0); background: var(--bg-1); }
-.fd-col.insp { border-left: 1px solid var(--bd-0); background: var(--bg-1); }
+.fd-col.panel { border-left: 1px solid var(--bd-0); background: var(--bg-1); }
+/* 中间列：文件表 / 增长 / 可回收三种主视图共用一层容器，
+   监听提示条挂在最上面，切视图时它不需要跟着重挂。 */
+.main-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+.main-col > * { min-width: 0; }
 
-/* 窄窗口响应式：优先保证文件表可用（云桌面/竖屏/分屏场景） */
+/* 监听变更提示条（主区域顶部 = 表头位置）：
+   后端只发事件不重扫，所以必须给一个明确的"要不要回顾"入口，
+   并且让"还没刷新"这件事在视觉上停在这里，而不是一闪而过的 toast。 */
+.watch-strip {
+  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
+  height: 24px; padding: 0 10px; background: var(--bg-3);
+  border-bottom: 1px solid var(--bd-0); color: var(--tx-1); font-size: 11.5px;
+  overflow: hidden; white-space: nowrap;
+}
+.watch-strip b { color: var(--tx-0); font-weight: 600; flex: 0 0 auto; }
+/* 计数是这条提示的核心信息：任何宽度下都完整保留，被压缩的只能是说明文字 */
+.watch-strip .mono { color: var(--tx-0); flex: 0 0 auto; }
+.watch-strip .section-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.watch-strip .spacer { flex: 1 1 auto; min-width: 0; }
+.watch-strip .btn { height: 18px; padding: 0 7px; font-size: 11px; }
+
+/* 窄窗口响应式：先收右栏、再收目录树，保证文件表始终是最后被压缩的（云桌面/竖屏/分屏）。
+   断点内收掉的列用 display:none 而非 0 宽：0 宽列里塞得下 300px 的子面板时会溢出到列表上。 */
 @media (max-width: 1100px) {
   .fd-body {
-    grid-template-columns: clamp(180px, 20vw, 236px) minmax(0, 1fr) clamp(198px, 22vw, 272px);
+    grid-template-columns: clamp(180px, 20vw, 236px) minmax(0, 1fr) clamp(240px, 24vw, 300px);
   }
+  /* 目录标题先保命：键盘提示和搜索框文案在窄窗口里让位 */
+  .kbd-hint { display: none; }
+  .titlebar .cmd-trigger { flex: 0 0 auto; min-width: 0; }
+  .titlebar .cmd-trigger .lbl { display: none; }
 }
 @media (max-width: 880px) {
   .fd-body {
     grid-template-columns: clamp(168px, 26vw, 220px) minmax(0, 1fr);
   }
-  .fd-col.insp { display: none; }
+  .fd-col.panel { display: none; }
+  /* 面板此时没有物理空间，留着开关只会让人以为按钮坏了 */
+  .titlebar .panel-btn { display: none; }
+  /* 第 2 行先砍次要操作（强制走 Ctrl+Shift+R、浏览走路径编辑），把宽度让给过滤框 */
+  .toolbar .force-btn,
+  .toolbar .browse-btn { display: none; }
+  .statusbar .st.secondary { display: none; }
 }
 @media (max-width: 620px) {
   .fd-body { grid-template-columns: minmax(0, 1fr); }
   .fd-col.tree { display: none; }
+  .titlebar .tree-btn { display: none; }
+  .toolbar .export-btn { display: none; }
+  .pathbar .meta { display: none; }
+  /* 主视图分段必须活下来（它是唯一的视图入口）：省宽度从别处来——
+     全盘搜索收成图标、分段按钮收窄内边距。 */
+  .titlebar .cmd-trigger { flex: 0 0 auto; min-width: 0; padding: 0 6px; }
+  .titlebar .cmd-trigger kbd { display: none; }
+  .titlebar .mainview-seg button { padding: 0 8px; }
+  /* 过滤框是这一行唯一还能伸缩的东西：不收紧的话列表/热图分段会被挤出右边界 */
+  .toolbar { gap: 4px; }
+  .toolbar .filter-box { flex: 1 1 auto; min-width: 96px; }
+  .toolbar .filter-box input { width: 100%; }
 }
 
 /* ── 标题栏 ──────────────────────────────────────────────── */
 .titlebar {
-  display: flex; align-items: center; gap: 8px; height: var(--titlebar-h);
-  padding-left: 10px;
+  display: flex; align-items: center; gap: 8px; height: var(--top-h);
+  padding: 0 10px;
   background: var(--bg-2); border-bottom: 1px solid var(--bd-0); user-select: none;
 }
+/* 面包屑在第 1 行里当主标题用：可伸缩，但别把后面的全盘搜索挤没 */
+.titlebar .pathbar { flex: 0 1 460px; min-width: 160px; height: 26px; }
 .titlebar .brand { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
 .titlebar .brand svg { width: 15px; height: 15px; color: var(--accent); }
 .titlebar .drag { flex: 1; height: 100%; }
-.titlebar .volumes { display: flex; gap: 5px; }
-.vol {
-  display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 7px;
-  background: var(--bg-1); border: 1px solid var(--bd-0); border-radius: var(--r);
-  color: var(--tx-1); font: 11px var(--font-ui); cursor: pointer;
-}
-.vol:hover { border-color: var(--bd-1); color: var(--tx-0); }
-.vol.on { border-color: var(--accent); background: var(--accent-dim); color: var(--accent-tx); }
-.vol .bar { width: 40px; height: 5px; border-radius: 2px; background: var(--bg-4); overflow: hidden; }
-.vol .bar i { display: block; height: 100%; background: var(--ok); }
-.vol .bar i.warn { background: var(--warn); }
-.vol .bar i.bad { background: var(--bad); }
 .cmd-trigger {
-  display: flex; align-items: center; gap: 8px; height: 22px; padding: 0 8px; min-width: 210px;
-  background: var(--bg-1); border: 1px solid var(--bd-0); border-radius: var(--r);
-  color: var(--tx-2); cursor: pointer; font-size: 11.5px;
+  display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 9px; flex: 0 1 320px; min-width: 120px;
+  background: var(--bg-0); border: 1px solid var(--bd-1); border-radius: var(--r);
+  color: var(--tx-3); cursor: pointer; font-size: 11.5px; white-space: nowrap;
 }
 .cmd-trigger:hover { border-color: var(--bd-1); color: var(--tx-1); }
+.cmd-trigger .lbl { overflow: hidden; text-overflow: ellipsis; }
 .cmd-trigger .sp { flex: 1; }
 /* 已删除 .winbtns / .winbtns button / .winbtns svg：全仓无 class="winbtns"（标题栏用原生装饰） */
 .theme-btn { background: none; border: 0; color: var(--tx-2); cursor: pointer; padding: 3px; border-radius: var(--r); }
@@ -164,7 +196,7 @@ kbd {
 
 /* ── 工具栏 ──────────────────────────────────────────────── */
 .toolbar {
-  display: flex; align-items: center; gap: 6px; height: var(--toolbar-h); padding: 0 8px;
+  display: flex; align-items: center; gap: 6px; height: var(--bar2-h); padding: 0 10px;
   background: var(--bg-1); border-bottom: 1px solid var(--bd-0);
 }
 .btn {
@@ -182,16 +214,18 @@ kbd {
 .sep { width: 1px; height: 18px; background: var(--bd-0); margin: 0 3px; }
 .spacer { flex: 1; }
 .pathbar {
-  display: flex; align-items: center; gap: 2px; height: 24px; padding: 0 8px; flex: 1;
-  max-width: 620px; min-width: 240px;
+  display: flex; align-items: center; gap: 2px; padding: 0 8px; min-width: 0;
   background: var(--bg-0); border: 1px solid var(--bd-0); border-radius: var(--r);
-  font: 12px var(--font-mono);
+  font: 12px var(--font-mono); overflow: hidden;
 }
-.pathbar .crumb { color: var(--tx-2); padding: 1px 4px; border-radius: 2px; cursor: pointer; }
+.pathbar .crumb {
+  color: var(--tx-2); padding: 1px 4px; border-radius: 2px; cursor: pointer;
+  max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
 .pathbar .crumb:hover { background: var(--bg-3); color: var(--tx-0); }
 .pathbar .crumb.cur { color: var(--tx-0); }
 .pathbar .caret { color: var(--tx-3); }
-.pathbar .meta { margin-left: auto; color: var(--tx-3); font-size: 11px; white-space: nowrap; }
+.pathbar .meta { margin-left: auto; padding-left: 6px; color: var(--tx-3); font-size: 11px; white-space: nowrap; flex: 0 0 auto; }
 .filter-box {
   display: flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px;
   background: var(--bg-0); border: 1px solid var(--bd-0); border-radius: var(--r); flex: 0 1 330px;
@@ -204,20 +238,53 @@ kbd {
 }
 .filter-box input::placeholder { color: var(--tx-3); font-family: var(--font-ui); }
 .filter-box .hits { color: var(--tx-3); font: 10.5px var(--font-mono); white-space: nowrap; }
-.seg { display: flex; border: 1px solid var(--bd-1); border-radius: var(--r); overflow: hidden; }
+.seg { display: flex; flex: 0 0 auto; border: 1px solid var(--bd-1); border-radius: var(--r); overflow: hidden; }
 .seg button {
   background: var(--bg-2); border: 0; border-right: 1px solid var(--bd-0); color: var(--tx-2);
-  font: 11.5px var(--font-ui); padding: 4px 9px; cursor: pointer;
+  font: 11.5px var(--font-ui); padding: 4px 9px; cursor: pointer; white-space: nowrap;
 }
 .seg button:last-child { border-right: 0; }
 .seg button.on { background: var(--bg-4); color: var(--tx-0); }
+/* 主视图分段在第 1 行：比第 2 行的"列表/热图"高一层，用主色下划线而不是块状选中，
+   避免和第 2 行那个 seg 长得一模一样造成层级误读。 */
+.titlebar .mainview-seg { height: 24px; border-color: transparent; background: var(--bg-0); }
+.titlebar .mainview-seg button {
+  display: flex; align-items: center; padding: 0 11px;
+  background: transparent; border-right: 0; color: var(--tx-2);
+}
+.titlebar .mainview-seg button:hover { color: var(--tx-0); background: var(--bg-3); }
+.titlebar .mainview-seg button.on {
+  background: var(--bg-4); color: var(--tx-0);
+  box-shadow: inset 0 -2px 0 var(--accent);
+}
 
 /* ── 目录树 ──────────────────────────────────────────────── */
 .tree-head {
   display: flex; align-items: center; gap: 6px; height: 26px; padding: 0 8px;
   border-bottom: 1px solid var(--bd-0); color: var(--tx-3);
   font-size: 10.5px; letter-spacing: .6px; text-transform: uppercase;
+  white-space: nowrap; overflow: hidden;
 }
+.tree-head svg { width: 12px; height: 12px; }
+/* 卷容量条从标题栏搬到目录树顶：和左侧树的 "C:" 行本来就是同一件事，
+   合并后省掉第 1 行的一段宽度，也避免两处对同一块盘给出不同结论。 */
+.tree-vols {
+  display: flex; gap: 4px; padding: 5px 6px; flex: 0 0 auto;
+  border-bottom: 1px solid var(--bd-0); overflow-x: auto; overflow-y: hidden;
+}
+.tree-vols .vol {
+  display: flex; align-items: center; gap: 4px; height: 21px; padding: 0 6px; flex: 0 0 auto;
+  background: var(--bg-2); border: 1px solid var(--bd-0); border-radius: var(--r);
+  color: var(--tx-2); font: 10.5px var(--font-mono); cursor: pointer;
+}
+.tree-vols .vol:hover { border-color: var(--bd-1); color: var(--tx-0); }
+.tree-vols .vol.on { border-color: var(--accent); background: var(--accent-dim); color: var(--accent-tx); }
+.tree-vols .vol .bar { width: 22px; height: 4px; border-radius: 2px; background: var(--bg-4); overflow: hidden; }
+.tree-vols .vol .bar i { display: block; height: 100%; background: var(--ok); }
+.tree-vols .vol .bar i.warn { background: var(--warn); }
+.tree-vols .vol .bar i.bad { background: var(--bad); }
+.tree-vols .vol .free { color: var(--tx-3); }
+.tree-vols .vol.on .free { color: var(--accent-tx); }
 .tree-scroll { flex: 1; overflow: auto; padding: 3px 0 8px; }
 .tnode {
   display: flex; align-items: center; gap: 6px; height: 22px; padding: 0 8px 0 6px;
@@ -321,32 +388,23 @@ kbd {
 .chip[disabled] { opacity: .45; cursor: not-allowed; }
 /* 已删除 .spark / .spark i / .spark i.h / .spark i.hh：全仓无 class="spark" */
 
-.dock {
-  position: relative;
-  border-top: 1px solid var(--bd-0);
-  background: var(--bg-1);
-  /* 固定高度但随视口收敛：窗口变矮时自动压缩，保证底栏始终在窗口底部 */
-  /* 矮窗口下自动压缩：保证文件表与状态栏都有位置 */
-  height: min(var(--dock-h), 30vh);
-  min-height: 88px;
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+/* 右栏工作区：六个标签在 300px 内必须排成一行，所以按钮等分且禁止换行；
+   标签文字是 2 个汉字 + 12px 图标，flex:1 的最小宽度足够，超窄时才允许裁掉图标。 */
+.panel-tabs {
+  display: flex; align-items: stretch; gap: 1px; height: 30px; padding: 0 4px;
+  border-bottom: 1px solid var(--bd-0); background: var(--bg-1); flex: 0 0 auto;
 }
-.dock-tabs .grip { color: var(--tx-3); font-size: 10.5px; display: flex; align-items: center; gap: 4px; }
-.dock-body { overscroll-behavior: contain; }
-.dock-tabs { display: flex; align-items: center; gap: 2px; height: 28px; padding: 0 8px; border-bottom: 1px solid var(--bd-0); }
-.dock-tabs button {
-  background: none; border: 0; color: var(--tx-2); font: 11.5px var(--font-ui);
-  padding: 4px 9px; border-radius: var(--r); cursor: pointer;
+.panel-tabs button {
+  flex: 1 1 0; min-width: 0; display: flex; align-items: center; justify-content: center; gap: 3px;
+  padding: 0 2px; background: none; border: 0; border-bottom: 2px solid transparent;
+  color: var(--tx-2); font: 11px var(--font-ui); white-space: nowrap; cursor: pointer;
 }
-.dock-tabs button:hover { background: var(--bg-3); color: var(--tx-0); }
-.dock-tabs button.on { background: var(--bg-4); color: var(--tx-0); }
-.dock-tabs .spacer { flex: 1; }
-.dock-tabs .note { color: var(--tx-3); font-size: 11px; }
-.dock-body { flex: 1; overflow: auto; padding: 9px 10px; min-height: 0; }
-.dock-body.no-pad { padding: 0; }
+.panel-tabs button:hover { color: var(--tx-0); background: var(--bg-3); }
+.panel-tabs button.on { color: var(--tx-0); border-bottom-color: var(--accent); }
+.panel-tabs button svg { width: 12px; height: 12px; flex: 0 0 12px; }
+.panel-body { flex: 1; min-height: 0; display: flex; flex-direction: column; overflow: hidden; }
+.panel-body > * { min-height: 0; }
+.panel-scroll { flex: 1; overflow: auto; padding: 9px 10px; }
 
 .statusbar {
   display: flex; align-items: center; height: var(--status-h);
@@ -462,9 +520,15 @@ kbd {
 .rowline .p { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; }
 .rowline .track { flex: 0 0 90px; height: 6px; background: var(--bg-3); border-radius: 2px; overflow: hidden; }
 .rowline .track i { display: block; height: 100%; background: var(--heat-4); }
-.cols2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
-.diff-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; height: 100%; min-height: 0; }
-.diff-col { border: 1px solid var(--bd-0); border-radius: var(--r); display: flex; flex-direction: column; min-height: 0; }
+/* minmax(0,1fr)：轨道带 auto 最小尺寸时，长路径会把两列撑出右栏（300px 下直接横向溢出） */
+.cols2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; }
+/* 右栏只有 300px，两列并排时每行只剩 135px，长路径会被截成同一个前缀，认不出是哪个文件；
+   改为上下两段（各自滚动），每行拿满宽度 */
+.diff-cols {
+  display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 6px; height: 100%; min-height: 0;
+}
+.diff-col { border: 1px solid var(--bd-0); border-radius: var(--r); display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .diff-col h5 {
   margin: 0; padding: 5px 8px; background: var(--bg-3); border-bottom: 1px solid var(--bd-0);
   color: var(--tx-2); font-size: 10.5px; text-transform: uppercase; letter-spacing: .5px;

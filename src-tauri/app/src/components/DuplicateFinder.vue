@@ -90,13 +90,18 @@ async function openPath(p) {
 
 <style scoped>
 .dup { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 9px 10px; }
-.dup-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dup-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.dup-bar .section-note { flex: 1 1 100%; }
 .dup-list { overflow: auto; flex: 1; min-height: 0; }
 .dup-group { border-bottom: 1px solid var(--bd-0); }
 .dup-head { display: flex; align-items: center; gap: 8px; height: 24px; cursor: pointer; color: var(--tx-1); }
 .dup-head:hover { background: var(--hover); }
-.dup-head .sz { width: 70px; color: var(--tx-0); }
-.dup-head .cnt { width: 52px; color: var(--tx-2); font-size: 10.5px; }
-.dup-head .lbl { color: var(--warn); font-size: 11.5px; }
+.dup-head .sz { flex: 0 0 auto; color: var(--tx-0); }
+.dup-head .cnt { flex: 0 0 auto; color: var(--tx-2); font-size: 10.5px; }
+.dup-head .lbl { flex: 0 0 auto; color: var(--warn); font-size: 11.5px; }
+.dup-head .tagline { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dup-files { padding: 2px 0 6px 20px; }
+/* 重复文件行的时间戳比体积长：列宽跟随内容，且不许折成两行 */
+.dup-files .rowline { white-space: nowrap; }
+.dup-files .rowline .k { flex: 0 0 auto; width: auto; }
 </style>

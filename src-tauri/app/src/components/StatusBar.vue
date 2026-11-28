@@ -81,13 +81,13 @@ const indexLabel = computed(() => {
       <span class="dot" :class="usnVerified ? '' : 'idle'" />
       {{ usnVerified ? 'USN 已校验' : 'USN 未校验' }}
     </span>
-    <span class="st" :title="'本次结果来源'">
+    <span class="st secondary" :title="'本次结果来源'">
       缓存 <b>{{ cacheLabel }}</b>
       <template v-if="scanTime"> · {{ scanTime < 1 ? Math.round(scanTime * 1000) + 'ms' : scanTime.toFixed(2) + 's' }}</template>
     </span>
     <span
       v-if="mcp"
-      class="st click"
+      class="st click secondary"
       :title="mcp.connected
         ? 'AI 客户端已通过 MCP 连接' + (mcp.client ? '（' + mcp.client + '）' : '') + '，点击查看配置'
         : 'MCP 未连接（点击复制配置到 Claude Desktop / Cursor）'"

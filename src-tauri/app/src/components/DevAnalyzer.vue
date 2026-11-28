@@ -103,19 +103,21 @@ async function openPath(p) {
 
 <style scoped>
 .dev { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 9px 10px; }
-.dev-bar { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+.dev-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
+.dev-bar .section-note { flex: 1 1 100%; }
 .dev-list { overflow: auto; flex: 1; min-height: 0; }
 .dev-cat { border-bottom: 1px solid var(--bd-0); }
+/* 右栏 300px：类别名可压缩，项数/大小定宽，条形与百分比让位给文字 */
 .dev-row {
-  display: flex; align-items: center; gap: 8px; height: 24px; cursor: pointer; color: var(--tx-1);
+  display: flex; align-items: center; gap: 6px; height: 24px; cursor: pointer; color: var(--tx-1);
 }
 .dev-row:hover { background: var(--hover); }
 .dev-row.open { color: var(--tx-0); }
-.dev-row .lbl { width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dev-row .cnt { width: 78px; text-align: right; color: var(--tx-3); font-size: 10.5px; }
-.dev-row .bar { flex: 1; height: 6px; background: var(--bg-3); border-radius: 2px; overflow: hidden; }
-.dev-row .bar i { display: block; height: 100%; background: var(--heat-4); }
-.dev-row .sz { width: 74px; text-align: right; color: var(--tx-0); }
-.dev-row .pct { width: 40px; text-align: right; color: var(--tx-3); font-size: 10.5px; }
+.dev-row .lbl { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dev-row .cnt { flex: 0 0 auto; text-align: right; color: var(--tx-3); font-size: 10.5px; white-space: nowrap; }
+/* 300px 里条形挤掉的是类别名，而百分比本来就表达了同一件事 */
+.dev-row .bar { display: none; }
+.dev-row .sz { flex: 0 0 auto; text-align: right; color: var(--tx-0); font-size: 10.5px; white-space: nowrap; }
+.dev-row .pct { flex: 0 0 26px; text-align: right; color: var(--tx-3); font-size: 10.5px; }
 .dev-detail { padding: 4px 0 8px 20px; }
 </style>

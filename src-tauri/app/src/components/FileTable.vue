@@ -2,9 +2,10 @@
 import { computed, ref } from 'vue'
 import Icon from './Icon.vue'
 import {
-  formatSize, formatSizeCompact, formatDateTime, formatRelative,
+  formatSize, formatDateTime, formatRelative,
   percentOf, heatLevel, heatVar, accessTimeReliable,
 } from '../utils/format.js'
+import { hintFor } from '../utils/hints.js'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -47,13 +48,9 @@ const rangeEnd = computed(() => Math.min(props.totalItems, props.page * props.pa
 const sortArrow = (key) =>
   props.sortConfig.column === key ? (props.sortConfig.direction === 'desc' ? '▼' : '▲') : ''
 
-const isTempPath = (p) => /(\\|\/)(temp|tmp|crashdumps|cache|caches|logs?)(\\|\/|$)/i.test(p || '')
-const hintOf = (item) => {
-  if (item.isDir) return { text: 'DIR', cls: '' }
-  if (isTempPath(item.path)) return { text: '临时/缓存', cls: 'warn' }
-  if (item.mtime && Date.now() / 1000 - item.mtime > 86400 * 180) return { text: '冷数据', cls: '' }
-  return { text: '', cls: '' }
-}
+// 提示列只说"值得动手"的：可回收缓存 / 临时缓存路径 / 冷数据。
+// 目录不再统一打 DIR 徽标（文件夹图标与"类型"已经表达，那只是噪音）。
+const hintOf = (item) => hintFor(item)
 
 const selectRow = (idx) => {
   selected.value = idx
@@ -176,12 +173,11 @@ const changePage = (p) => {
       </div>
     </div>
 
+    <!-- 表尾只留"本页范围 / 总数"与分页：总量、大小、文件/目录数统一由状态栏出一次 -->
     <div class="tfoot">
       <span>
         显示 <b>{{ rangeStart }}–{{ rangeEnd }}</b> / <b>{{ totalItems.toLocaleString() }}</b> 项
       </span>
-      <span>合计 <b>{{ formatSizeCompact(totalSize) }}</b></span>
-      <span v-if="filter">过滤 <span class="mono" style="color:var(--tx-1)">{{ filter }}</span></span>
       <span class="pager">
         <button :disabled="page <= 1" title="第一页" @click="changePage(1)">«</button>
         <button :disabled="page <= 1" @click="changePage(page - 1)">上一页</button>

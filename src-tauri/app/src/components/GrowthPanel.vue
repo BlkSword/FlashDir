@@ -208,12 +208,14 @@ async function openPath(p) {
 
 <style scoped>
 .growth { display: flex; flex-direction: column; height: 100%; min-height: 0; }
-.growth-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+/* 右栏只有 300px：按钮排不下就换行，说明文字独占一行，不要挤成竖排 */
+.growth-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.growth-bar .section-note { flex: 1 1 100%; }
 .trend {
-  display: flex; align-items: flex-end; gap: 8px; height: 92px;
+  display: flex; align-items: flex-end; gap: 6px; height: 92px; overflow-x: auto;
   padding: 0 2px 2px; border-bottom: 1px solid var(--bd-0); margin-bottom: 4px;
 }
-.bar-wrap { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
+.bar-wrap { flex: 1 1 56px; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; min-width: 0; }
 .bar { width: 100%; max-width: 46px; background: var(--heat-1); border-radius: 2px 2px 0 0; }
 .bar-wrap:hover .bar { background: var(--accent); }
 .val { font-size: 10px; color: var(--tx-1); margin-top: 2px; }
@@ -221,5 +223,8 @@ async function openPath(p) {
 .delta { font-size: 10px; color: var(--tx-2); }
 .delta.up { color: var(--bad); }
 .delta.down { color: var(--ok); }
-.diff-summary { display: flex; align-items: center; gap: 10px; margin: 6px 0 2px; }
+/* 300px 右栏：结论行换行显示，徽标不许被挤成竖排 */
+.diff-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin: 6px 0 2px; }
+.diff-summary .badge { flex: 0 0 auto; white-space: nowrap; }
+.diff-summary .section-note { flex: 1 1 100%; }
 </style>

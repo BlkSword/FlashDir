@@ -2,7 +2,7 @@
 import { ref, computed, watch, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
-import { formatSizeCompact } from '../utils/format.js'
+import { formatSizeCompact, usageClass } from '../utils/format.js'
 import { formatError } from '../utils/format.js'
 
 const props = defineProps({
@@ -10,6 +10,8 @@ const props = defineProps({
   selectedPath: { type: String, default: '' },
   volumes: { type: Array, default: () => [] },
   history: { type: Array, default: () => [] },
+  /** 当前所在盘符：卷容量条的高亮态用它，避免树里再算一遍路径 */
+  currentDrive: { type: String, default: '' },
 })
 const emit = defineEmits(['navigate', 'error'])
 
@@ -192,6 +194,9 @@ async function onKey(e) {
 
 /** 路径末段（模板里避免使用正则字面量：Vue 表达式解析器不支持） */
 const baseName = (p) => (p || '').split(/[\/]/).filter(Boolean).pop() || p || ''
+
+const usedRatio = (v) => (v.totalBytes ? (v.totalBytes - v.freeBytes) / v.totalBytes : 0)
+const volTitle = (v) => `${v.letter}: ${v.fs || '未知'}${v.label ? ' · ' + v.label : ''}\n已用 ${formatSizeCompact(v.totalBytes - v.freeBytes)} / ${formatSizeCompact(v.totalBytes)}`
 </script>
 
 <template>
@@ -199,10 +204,25 @@ const baseName = (p) => (p || '').split(/[\/]/).filter(Boolean).pop() || p || ''
     <div class="tree-head">
       <Icon name="folder" :size="12" />
       <span>目录 · 按占用排序</span>
-      <span class="section-note" style="font-size:10px;margin-left:4px">↑↓ ←→ Enter</span>
+      <span class="section-note kbd-hint" style="font-size:10px;margin-left:4px">↑↓ ←→ Enter</span>
       <span class="spacer" style="flex:1" />
       <button class="theme-btn" style="padding:0 2px" title="刷新目录树" @click="loadRoot">
         <Icon name="refresh" :size="12" />
+      </button>
+    </div>
+    <!-- 卷容量条：从标题栏搬到树顶，和下面的盘符列表合并成一处 -->
+    <div v-if="volumes.length" class="tree-vols">
+      <button
+        v-for="v in volumes"
+        :key="'vol-' + v.letter"
+        class="vol"
+        :class="{ on: v.letter === currentDrive }"
+        :title="volTitle(v)"
+        @click="emit('navigate', v.letter + ':/')"
+      >
+        <span>{{ v.letter }}:</span>
+        <span class="bar"><i :class="usageClass(usedRatio(v))" :style="{ width: Math.min(100, usedRatio(v) * 100) + '%' }" /></span>
+        <span class="free">{{ formatSizeCompact(v.freeBytes) }}</span>
       </button>
     </div>
     <div class="tree-scroll" tabindex="0" @keydown="onKey" @click="ensureFocus">
@@ -224,22 +244,6 @@ const baseName = (p) => (p || '').split(/[\/]/).filter(Boolean).pop() || p || ''
           <Icon class="ico" :name="row.node.open ? 'folder-open' : 'folder'" :size="13" />
           <span class="lbl">{{ row.node.name }}</span>
           <span class="sz">{{ formatSizeCompact(row.node.size) }}</span>
-        </div>
-      </template>
-
-      <template v-if="volumes.length">
-        <div class="tree-sec">驱动器</div>
-        <div
-          v-for="v in volumes"
-          :key="'vol-' + v.letter"
-          class="tnode"
-          :class="{ on: (selectedPath || '').toUpperCase().startsWith(v.letter + ':') && selectedPath.length <= 3 }"
-          @click="emit('navigate', v.letter + ':/')"
-        >
-          <span class="twist" />
-          <Icon class="ico" name="drive" :size="13" />
-          <span class="lbl">{{ v.letter }}: {{ v.label || (v.fs || '') }}</span>
-          <span class="sz">{{ formatSizeCompact(v.freeBytes) }} 可用</span>
         </div>
       </template>
 

@@ -211,21 +211,26 @@ async function openPath(p) {
 
 <style scoped>
 .snap { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 9px 10px; }
-.snap-bar { display: flex; align-items: center; gap: 6px; margin-bottom: 8px; }
+.snap-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+.snap-bar .section-note { flex: 1 1 100%; }
 .snap-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
 .snap-list { max-height: 34%; overflow: auto; border: 1px solid var(--bd-0); border-radius: var(--r); }
 .snap-row {
-  display: flex; align-items: center; gap: 10px; height: 23px; padding: 0 8px;
+  display: flex; align-items: center; gap: 6px; height: 23px; padding: 0 6px;
   border-bottom: 1px solid var(--bd-0); color: var(--tx-1); cursor: pointer; font-size: 11.5px;
 }
 .snap-row:last-child { border-bottom: 0; }
 .snap-row:hover { background: var(--hover); }
 .snap-row.on { background: var(--sel); color: var(--tx-0); }
-.snap-row .t { width: 120px; }
-.snap-row .c { width: 84px; color: var(--tx-3); }
-.snap-row .s { width: 66px; color: var(--tx-0); }
+/* 行宽只有 300px：时间列可压缩，项数/大小列定宽，删除按钮留出位置 */
+.snap-row .t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.snap-row .c { flex: 0 0 auto; color: var(--tx-3); font-size: 10.5px; }
+.snap-row .s { flex: 0 0 auto; color: var(--tx-0); }
+.snap-row .chip { padding: 0 6px; height: 19px; }
 .snap-diff { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.diff-summary { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; }
+.diff-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 6px; }
+.diff-summary .badge { flex: 0 0 auto; white-space: nowrap; }
+.diff-summary .section-note { flex: 1 1 100%; }
 .diff-cols { flex: 1; min-height: 0; }
 /* 已删除项：去掉 .diff-row:hover 的高亮与手型，明确"不可打开" */
 .diff-row.gone { cursor: default; }
