@@ -569,6 +569,7 @@ impl MftScanner {
         let mut data_read: u64 = 0;
         // fixup 校验失败数按"本次扫描增量"汇总输出，不逐条打印刷屏
         let failures_before = FIXUP_FAILURES.load(Ordering::Relaxed);
+        let parse_bounds_before = PARSE_BOUNDS_FAILURES.load(Ordering::Relaxed);
 
         unsafe {
             for (start_lcn, cluster_count) in data_runs {
@@ -674,6 +675,12 @@ impl MftScanner {
             .saturating_sub(failures_before);
         if failed > 0 {
             eprintln!("[MFT] update sequence 校验失败 {failed} 条记录，已按解析失败跳过");
+        }
+        let parse_bounds = PARSE_BOUNDS_FAILURES
+            .load(Ordering::Relaxed)
+            .saturating_sub(parse_bounds_before);
+        if parse_bounds > 0 {
+            eprintln!("[MFT] 属性结构越界 {parse_bounds} 条记录，已按解析失败跳过");
         }
 
         // 重解析点（junction / 符号链接 / OneDrive 占位文件）在 MFT 路径下**不做区分**，
@@ -964,7 +971,9 @@ fn parse_mft_record_info(data: &[u8], frn: u64) -> Option<MftRecordInfo> {
     // 未命名 $DATA 的真实大小：$FILE_NAME.RealSize 对常驻/小文件经常是 0
     let mut data_size: u64 = 0;
     loop {
-        if attr_offset + 16 > data.len() {
+        // 属性头要读到 0x16（resident 的 content length / offset 在 0x10/0x14）；
+        // 旧实现只校验 16 字节就去读，损坏记录（属性头贴着记录尾部）会越界 panic。
+        if attr_offset + 0x18 > data.len() {
             break;
         }
 
@@ -1119,7 +1128,9 @@ fn parse_mft_record(data: &[u8], record_index: usize) -> Option<MftEntry> {
     let mut data_size: u64 = 0;
 
     loop {
-        if attr_offset + 16 > data.len() {
+        // 属性头要读到 0x16（resident 的 content length / offset 在 0x10/0x14）；
+        // 旧实现只校验 16 字节就去读，损坏记录（属性头贴着记录尾部）会越界 panic。
+        if attr_offset + 0x18 > data.len() {
             break;
         }
 
@@ -1192,9 +1203,16 @@ fn parse_mft_record(data: &[u8], record_index: usize) -> Option<MftEntry> {
             // 未命名 $DATA 属性：从中读取文件真实大小
             let size = if non_resident == 0 {
                 // resident $DATA：content length 就是文件大小
+                //（循环头部的 0x18 守卫已覆盖 0x10..0x14 的读取）
                 u32_from_le(&data[attr_offset + 0x10..attr_offset + 0x14]) as u64
             } else {
-                // non-resident $DATA：DataSize 在属性头 0x30 偏移处
+                // non-resident $DATA：DataSize 在属性头 0x30 偏移处，需要 0x38 字节。
+                // 损坏记录的属性长度可能不足以覆盖它（旧实现直接切片 → 越界 panic，
+                // rayon 把 panic 传播出来后整次扫描失败），按"记录损坏"整条跳过。
+                if attr_offset + 0x38 > data.len() {
+                    PARSE_BOUNDS_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
                 u64_from_le(&data[attr_offset + 0x30..attr_offset + 0x38])
             };
             if size > data_size {
@@ -1349,6 +1367,12 @@ fn read_utf16le(data: &[u8]) -> String {
 /// 全量扫描结束时汇总输出一次（单条读取路径的失败也计入，留给下次扫描汇报）。
 static FIXUP_FAILURES: AtomicU64 = AtomicU64::new(0);
 
+/// 解析属性时发现结构越界（记录被截断/损坏）而整条跳过的条数。
+///
+/// 与 FIXUP_FAILURES 分开统计：fixup 校验通过、但属性头声称的长度超出记录尾部
+/// 是另一类损坏（典型是 $DATA 头被截断），需要单独可观测。
+static PARSE_BOUNDS_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 /// 规范化扇区大小：只接受真实存在的取值（512 与 4Kn 的 4096，以及 1K/2K），
 /// 其余（0 / 过大 / 其他异常值）一律回退到 512，避免越界或算出错误的 fixup 位置。
 #[inline]
@@ -1394,22 +1418,38 @@ fn apply_mft_fixup(data: &mut [u8], sector_size: usize) -> bool {
     }
 
     let sector_size = normalize_sector_size(sector_size);
-    for i in 0..sectors {
-        // (i + 1) * sector_size - 2：全部走 checked，避免异常扇区大小造成回绕
-        let Some(pos) = (i + 1)
+    // 扇区末尾位置的换算：(i + 1) * sector_size - 2，全部走 checked，
+    // 避免异常扇区大小造成回绕。
+    let sector_fixup_pos = |i: usize| -> Option<usize> {
+        (i + 1)
             .checked_mul(sector_size)
             .and_then(|end| end.checked_sub(2))
-        else {
+    };
+
+    // 第一阶段：**只校验、不写回**。
+    // 旧实现边校验边写回，第 2 个扇区校验失败时第 1 个扇区已经被改成原始值，
+    // 与"失败不写回"的注释相反：调用方（IOCTL 路径）失败后按原样解析，读到的是
+    // 半修复的记录。两阶段保证失败时 buffer 逐字节不变。
+    for i in 0..sectors {
+        let Some(pos) = sector_fixup_pos(i) else {
             return false;
         };
         if pos + 2 > data.len() {
             return false;
         }
-        let current = u16_from_le(&data[pos..pos + 2]);
-        if current != signature {
-            // fixup signature 不匹配，记录可能损坏；但仍尝试恢复
+        // fixup signature 不匹配：记录可能损坏
+        if u16_from_le(&data[pos..pos + 2]) != signature {
             return false;
         }
+    }
+
+    // 第二阶段：全部扇区校验通过后统一写回。
+    // update sequence array 的越界已由上面的 update_sequence_end 检查覆盖：
+    // i < sectors = count - 1 ⇒ original_offset + 2 ≤ update_sequence_end ≤ len。
+    for i in 0..sectors {
+        let Some(pos) = sector_fixup_pos(i) else {
+            return false;
+        };
         let original_offset = update_sequence_offset + 2 + i * 2;
         let original = u16_from_le(&data[original_offset..original_offset + 2]);
         data[pos..pos + 2].copy_from_slice(&original.to_le_bytes());
@@ -1812,6 +1852,91 @@ mod fixup_and_runs_tests {
             mft_data_runs: data_runs,
             cancel_id: 0,
         }
+    }
+
+    /// 只构造到"头部 + 第 1 个属性"的最小小记录，用于越界解析测试。
+    /// `attr_type` / `attr_len` / `non_resident` 写在 0x30 偏移处的属性头上。
+    fn make_record_with_attr(
+        data_len: usize,
+        attr_type: u32,
+        attr_len: u32,
+        non_resident: u8,
+    ) -> Vec<u8> {
+        let mut data = vec![0u8; data_len];
+        data[0..4].copy_from_slice(&MFT_FILE_SIGNATURE.to_le_bytes());
+        data[0x14..0x16].copy_from_slice(&48u16.to_le_bytes());
+        data[0x16..0x18].copy_from_slice(&MFT_RECORD_IN_USE.to_le_bytes());
+        data[48..52].copy_from_slice(&attr_type.to_le_bytes());
+        data[52..56].copy_from_slice(&attr_len.to_le_bytes());
+        data[56] = non_resident;
+        data[57] = 0; // 未命名属性
+        data
+    }
+
+    /// 缺陷：`parse_mft_record` 读未命名 $DATA 的 DataSize（属性头 0x30）时没有
+    /// 长度守卫，属性头被截断的损坏记录会越界 panic；rayon 把 panic 传播出来后
+    /// 整次 MFT 扫描失败。修复后应整条跳过（返回 None）并计入 PARSE_BOUNDS_FAILURES。
+    #[test]
+    fn truncated_non_resident_data_attribute_is_skipped() {
+        let before = PARSE_BOUNDS_FAILURES.load(Ordering::Relaxed);
+        // 记录在 0x50 处截断：属性头只到 80 字节，而读 DataSize 需要 0x38（104）字节
+        let broken = make_record_with_attr(80, ATTR_DATA, 16, 1);
+        assert!(
+            parse_mft_record(&broken, 7).is_none(),
+            "越界的 $DATA 属性必须整条跳过（旧实现此处直接 panic）"
+        );
+        let after = PARSE_BOUNDS_FAILURES.load(Ordering::Relaxed);
+        assert_eq!(after - before, 1, "越界应计入 PARSE_BOUNDS_FAILURES");
+
+        // 反向对照 1：同样结构只要够长（含 0x38 字节头）就能正常读出 DataSize
+        let mut ok = make_record_with_attr(112, ATTR_DATA, 64, 1);
+        ok[48 + 0x30..48 + 0x38].copy_from_slice(&4096u64.to_le_bytes());
+        let parsed = parse_mft_record(&ok, 8).expect("合法记录应解析出占位条目");
+        assert_eq!(parsed.real_size, 4096);
+
+        // 反向对照 2：resident $DATA 的 content length（0x10）落在 0x18 头守卫内
+        let mut resident = make_record_with_attr(96, ATTR_DATA, 16, 0);
+        resident[48 + 0x10..48 + 0x14].copy_from_slice(&12345u32.to_le_bytes());
+        let parsed = parse_mft_record(&resident, 9).expect("合法 resident $DATA 应可解析");
+        assert_eq!(parsed.real_size, 12345);
+    }
+
+    /// 缺陷：属性头本身被截断（resident 的 content length/offset 在 0x10/0x14）时，
+    /// 旧实现只校验 16 字节就去读，损坏记录越界 panic。
+    /// 修复后按"没有 $FILE_NAME"处理（返回占位条目），不再 panic。
+    #[test]
+    fn truncated_attribute_header_does_not_panic() {
+        // 记录长 64：属性头只到 64 字节，读 0x10/0x14 分别需要 84/86 字节
+        let record = make_record_with_attr(64, ATTR_FILE_NAME, 16, 0);
+        let parsed = parse_mft_record(&record, 11).expect("占位条目");
+        assert_eq!(parsed.name, "<record_11>");
+
+        // 同一条畸形记录走 USN 路径的 parse_mft_record_info 也不能 panic
+        let info = parse_mft_record_info(&record, 11).expect("占位记录");
+        assert_eq!(info.name, "<record_11>");
+    }
+
+    /// 缺陷：`apply_mft_fixup` 在第 i>0 个扇区 mismatch 时**已经写回**了前面扇区的
+    /// 原始值，与"失败不写回"的注释相反（IOCTL 路径失败后按原样解析会读到半修复
+    /// 记录）。修复后两阶段：先全量校验，全部通过才写回。
+    #[test]
+    fn fixup_second_sector_failure_leaves_record_intact() {
+        // 只破坏第 2 个扇区末尾的 signature（第 1 个扇区仍合法）
+        let mut rec = make_record(1024, 512);
+        rec[1022..1024].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        let before = rec.clone();
+        assert!(!apply_mft_fixup(&mut rec, 512), "第 2 扇区坏了必须判失败");
+        assert_eq!(
+            rec, before,
+            "失败时第 1 扇区也不得写回（旧实现会把 0xABCD 改成 0x1000）"
+        );
+
+        // 带兜底的版本两种步长都失败时同样逐字节不变
+        let mut rec2 = make_record(1024, 512);
+        rec2[1022..1024].copy_from_slice(&0xBEEFu16.to_le_bytes());
+        let before2 = rec2.clone();
+        assert!(!apply_mft_fixup_with_fallback(&mut rec2, 4096));
+        assert_eq!(rec2, before2);
     }
 
     /// 缺陷 3 + 5：record_size 为 0 不得除零；偏移乘法溢出不得回绕。

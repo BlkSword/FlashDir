@@ -181,8 +181,10 @@ fn print_table(items: &[scan::Item], total_size: i64, scan_time: f64, file_count
 
     for item in items {
         let type_str = if item.is_dir { "<DIR>" } else { "" };
-        let name = if item.name.len() > 48 {
-            format!("{}...", &item.name[..45])
+        // 按**字符**数截断（旧实现 `&item.name[..45]` 是字节切片，ASCII+CJK
+        // 混排时可能切在 UTF-8 续字节上直接 panic）；列宽 {:<50} 也是按字符计。
+        let name = if item.name.chars().count() > 48 {
+            format!("{}...", scan::truncate_chars(&item.name, 45))
         } else {
             item.name.to_string()
         };

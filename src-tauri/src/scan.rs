@@ -667,6 +667,18 @@ pub fn format_size(bytes: i64) -> CompactString {
     }
 }
 
+/// 按**字符**（而不是字节）截取字符串前缀，最多保留 `max_chars` 个字符。
+///
+/// CLI 的表格列宽按字符数排版，而 `&name[..45]` 是按字节切片：ASCII + 中文
+/// 混排时第 45 个字节可能落在 UTF-8 续字节上，输出时直接 panic。
+/// 字符边界只能由 `char_indices` 给出，这里统一提供安全的截断。
+pub fn truncate_chars(s: &str, max_chars: usize) -> &str {
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => &s[..idx],
+        None => s,
+    }
+}
+
 /// 从绝对路径派生文件名（`path` 的最后一段）。
 ///
 /// 落盘 blob 不再保存 `name`（见 `disk_cache::ItemDisk`），载入时用它派生；
@@ -1200,6 +1212,36 @@ fn aggregate_directory_sizes(items: &mut Vec<Item>) -> i64 {
     total_size
 }
 
+/// 流式 MFT 的批大小：每批回调返回后即可释放，峰值内存与它成正比。
+/// 与全盘索引构建（main.rs 的 MFT_BATCH）保持一致，避免两条路径行为差异。
+const MFT_STREAM_BATCH: usize = 50_000;
+
+/// 把流式 MFT 的一批条目按目标目录前缀筛选后追加进 `items`。
+///
+/// 与旧的"整卷 collect 再 filter"用同一个前缀判断，只是把过滤前移进批回调，
+/// 不再物化整卷条目；`Vec<MftFileInfo>` 按值传入，批处理完即可释放。
+fn append_mft_batch_items(
+    batch: Vec<crate::fs::MftFileInfo>,
+    drive: char,
+    vol_prefix: &str,
+    items: &mut Vec<Item>,
+) {
+    items.extend(
+        batch
+            .into_iter()
+            .filter(|f| starts_with_ignore_case(&f.path, vol_prefix))
+            .map(|f| Item {
+                path: mft_path_to_abs(drive, &f.path),
+                name: CompactString::from(f.name),
+                size: f.size as i64,
+                size_formatted: CompactString::new(), // 聚合后由展示层格式化
+                is_dir: f.is_dir,
+                mtime: f.mtime,
+                atime: f.atime,
+            }),
+    );
+}
+
 /// 尝试使用 MFT 直接读取扫描（Everything 式快速路径）
 /// 仅在 Windows + 管理员权限 + NTFS 卷上生效
 /// 返回 None 表示不可用，调用者应回退到目录遍历
@@ -1228,9 +1270,11 @@ fn try_mft_scan_path(
         );
     }
 
-    // 尝试 MFT 全卷扫描（复用调用方的取消代号）
-    let mft_result = crate::fs::try_mft_scan_with_cancel(&root_path_str, scan_id)?;
-
+    // 尝试 MFT 全卷扫描（复用调用方的取消代号）。
+    // 必须走**流式**入口：非流式的 try_mft_scan_with_cancel 会把整卷 MftFileInfo
+    // （百万级条目，path/name 各一份 String）先物化，再按目标前缀过滤，
+    // 扫一个子目录的峰值内存≈全盘。改成批回调里边过滤边建 items 后，
+    // 峰值只与批次大小 + 目标目录条目数相关。
     let total_start = std::time::Instant::now();
 
     perf_monitor.start_io_phase();
@@ -1239,22 +1283,16 @@ fn try_mft_scan_path(
     // 过滤：只保留目标目录下的文件
     // MFT 返回的路径是 volume-relative（不带盘符），需用 volume-relative 前缀匹配
     let normalized_root = vol_prefix;
+    let mut items: Vec<Item> = Vec::new();
+    let summary = crate::fs::try_mft_scan_streaming_with_cancel(
+        &root_path_str,
+        scan_id,
+        MFT_STREAM_BATCH,
+        |batch| append_mft_batch_items(batch, drive, &normalized_root, &mut items),
+    )?;
 
-    let mut items: Vec<Item> = mft_result
-        .files
-        .into_iter()
-        .filter(|f| starts_with_ignore_case(&f.path, &normalized_root))
-        .map(|f| Item {
-            path: mft_path_to_abs(drive, &f.path),
-            name: CompactString::from(f.name),
-            size: f.size as i64,
-            size_formatted: CompactString::new(), // 下面统一格式化
-            is_dir: f.is_dir,
-            mtime: f.mtime,
-            atime: f.atime,
-        })
-        .collect();
-
+    // 计数口径仍以过滤后的 items 为准：流式 summary 统计的是整卷（还把卷根算作
+    // 一个目录），直接拿来用会把目标目录之外的条目也计进去。
     let file_count = items.iter().filter(|i| !i.is_dir).count();
     let dir_count = items.iter().filter(|i| i.is_dir).count();
 
@@ -1291,7 +1329,9 @@ fn try_mft_scan_path(
         file_count,
         dir_count,
         total.as_secs_f64(),
-        mft_result.file_count + mft_result.dir_count
+        // -1：卷根目录不在任何批次的条目里（scan_streaming 跳过 FRN 5），
+        // 但 summary 的计数包含它，与全盘索引构建处的 -1 口径一致
+        (summary.file_count + summary.dir_count).saturating_sub(1)
     );
 
     // 保存 USN 检查点，并把"开始扫描前的 USN 位置"写入缓存元数据，
@@ -1490,6 +1530,23 @@ fn update_usn_checkpoint(
     }
 }
 
+/// USN 增量应用阶段每处理这么多条变更检查一次取消。
+///
+/// 一次增量最多 MAX_USN_CHANGES(1200) 条，但每条都要读 MFT（解析 FRN→路径、
+/// 读记录大小），实际可能跑数十秒；逐条查原子变量没有必要，按批检查即可让
+/// "取消"在增量校验期间生效（1200 条内最多 19 次检查）。
+const USN_CANCEL_CHECK_BATCH: usize = 64;
+
+/// USN 增量应用长循环里的取消判定。
+///
+/// 语义完全交给 cancel.rs 的 generation 模型：只判断 `scan_id` 这一代是否已被
+/// 取消（新发起的扫描不受旧的取消请求影响），0 表示未领取代号、永不取消。
+#[inline]
+fn usn_cancelled(scan_id: u64, processed: usize) -> bool {
+    // 放在批边界上判断：非边界直接短路，不读原子变量
+    processed % USN_CANCEL_CHECK_BATCH == 0 && crate::cancel::is_requested_for(scan_id)
+}
+
 /// 使用 USN Journal 对某目录缓存做增量校验。
 ///
 /// `base_items` / `verified_usn` 来自该目录缓存元数据。返回：
@@ -1612,6 +1669,16 @@ fn try_usn_incremental_update(
     }
 
     // ── 以下开始真正应用变更 ──
+    // 变更列表已拿到、尚未改动任何缓存：先响应一次取消，避免在"克隆整份条目 +
+    // 逐条读 MFT"的长流程里完全无视取消按钮。
+    // 返回 Stale 而不是 None：None 会让调用方回到缓存分支，可能把"增量没应用完"
+    // 的旧缓存当命中返回；Stale 会强制全量扫描，而全量扫描入口会再次检查取消
+    // 并立刻返回"扫描已取消"。
+    if usn_cancelled(scan_id, 0) {
+        eprintln!("[USN] 增量应用开始前收到取消请求，转为全量扫描");
+        return Some(UsnUpdate::Stale);
+    }
+
     // 构建可变的条目索引（只在确实存在变更时才克隆整份条目）
     let mut items_map: HashMap<CompactString, Item> =
         HashMap::with_capacity(base_items.len() + relevant.len());
@@ -1648,7 +1715,11 @@ fn try_usn_incremental_update(
     // 匹配不上缓存（典型表现：目录改名前的删除记录被静默丢弃）。
     // 解析祖先路径时，对"改名 USN 晚于当前记录"的节点回退使用旧名即可还原当时路径。
     let mut rename_history: HashMap<u64, Vec<(i64, String)>> = HashMap::new();
-    for change in &relevant {
+    for (i, change) in relevant.iter().enumerate() {
+        if usn_cancelled(scan_id, i) {
+            eprintln!("[USN] 增量应用期间收到取消请求，转为全量扫描");
+            return Some(UsnUpdate::Stale);
+        }
         if change.reason & crate::fs::USN_REASON_RENAME_OLD_NAME != 0 {
             rename_history
                 .entry(change.file_ref)
@@ -1661,7 +1732,11 @@ fn try_usn_incremental_update(
     // 同一批次里"先创建后删除"（临时文件很常见）或"连续改名"时，
     // 较早的创建/改名新名记录已被后续记录取代，不能再写入缓存，否则留下幽灵条目。
     let mut superseded_frn_usn: HashMap<u64, i64> = HashMap::new();
-    for change in &relevant {
+    for (i, change) in relevant.iter().enumerate() {
+        if usn_cancelled(scan_id, i) {
+            eprintln!("[USN] 增量应用期间收到取消请求，转为全量扫描");
+            return Some(UsnUpdate::Stale);
+        }
         let supersedes = change.reason
             & (crate::fs::USN_REASON_FILE_DELETE | crate::fs::USN_REASON_RENAME_OLD_NAME)
             != 0;
@@ -1677,7 +1752,13 @@ fn try_usn_incremental_update(
 
     // ── Phase 1：删除 / 重命名旧名（先移除） ──
     let mut removed_abs_paths: Vec<String> = Vec::new();
-    for change in &relevant {
+    for (i, change) in relevant.iter().enumerate() {
+        // 本阶段只改本地 items_map / removed_abs_paths，写回在循环之后，
+        // 因此在这里提前退出不会留下写了一半的全局索引。
+        if usn_cancelled(scan_id, i) {
+            eprintln!("[USN] 增量应用期间收到取消请求，转为全量扫描");
+            return Some(UsnUpdate::Stale);
+        }
         let is_delete = change.reason & crate::fs::USN_REASON_FILE_DELETE != 0;
         let is_rename_old = change.reason & crate::fs::USN_REASON_RENAME_OLD_NAME != 0;
         if !is_delete && !is_rename_old {
@@ -1762,7 +1843,13 @@ fn try_usn_incremental_update(
 
     // ── Phase 2：创建 / 重命名新名 / 数据变化（后写入） ──
     let mut upserted_entries: Vec<crate::global_search::IndexEntry> = Vec::new();
-    for change in &relevant {
+    for (i, change) in relevant.iter().enumerate() {
+        // 每条变更都要读一次 MFT（+ 逐级解析父目录），取消在这里最有意义。
+        // 与 Phase 1 同理：本阶段的数据先攒在本地，写回在循环之后。
+        if usn_cancelled(scan_id, i) {
+            eprintln!("[USN] 增量应用期间收到取消请求，转为全量扫描");
+            return Some(UsnUpdate::Stale);
+        }
         let is_create = change.reason & crate::fs::USN_REASON_FILE_CREATE != 0;
         let is_rename_new = change.reason & crate::fs::USN_REASON_RENAME_NEW_NAME != 0;
         let is_data_change = change.reason
@@ -2488,6 +2575,159 @@ mod tests {
         // 说明：冷页缓存下读取 370MB 单份 blob 是**磁盘带宽**瓶颈（实测约 17s），
         // 热页缓存下同一次读取约 1s；反序列化本身只占其中一小部分。
         // 真正的放大来自"每个目录一份 blob"的设计：C:\ 一份就是 370MB / 193 万条。
+    }
+
+    /// 缺陷：扫子目录走**非流式** MFT 时，要先把整卷 MftFileInfo 物化，再用
+    /// volume-relative 前缀过滤，峰值内存≈全盘。修复后由批回调
+    /// `append_mft_batch_items` 边过滤边累积。本测试钉住两点：
+    /// 1) 结果与"整卷 collect 再 filter"（旧实现形状）逐项一致，包括
+    ///    目录自身/前缀相似的兄弟目录不能被误收；
+    /// 2) 批次边界不影响结果 —— 同一批数据任意切分都必须得到同样的 items，
+    ///    以及同样的 aggregate_directory_sizes 聚合结果。
+    #[test]
+    fn streaming_mft_batches_match_full_filter() {
+        use crate::fs::MftFileInfo;
+
+        let mk = |path: &str, name: &str, size: u64, is_dir: bool| MftFileInfo {
+            path: path.to_string(),
+            name: name.to_string(),
+            size,
+            is_dir,
+            mtime: 1,
+            atime: 2,
+        };
+
+        let all = vec![
+            // 目标目录自身：路径不带尾随 '/'，不应进入 items（旧行为也如此）
+            mk("users/xxx", "xxx", 0, true),
+            mk("users/xxx/a.txt", "a.txt", 10, false),
+            mk("users/xxx/sub", "sub", 0, true),
+            mk("users/xxx/sub/b.bin", "b.bin", 20, false),
+            // 前缀相似但不是子目录："users/xxx2/..." 不能被 "users/xxx/" 命中
+            mk("users/xxx2/no.txt", "no.txt", 99, false),
+            mk("windows/no.txt", "no.txt", 1, false),
+        ];
+
+        // 参考实现 = 旧代码形状（collect 后 filter）
+        let reference: Vec<(String, String, i64, bool)> = all
+            .iter()
+            .filter(|f| starts_with_ignore_case(&f.path, "users/xxx/"))
+            .map(|f| {
+                (
+                    mft_path_to_abs('C', &f.path).to_string(),
+                    f.name.clone(),
+                    f.size as i64,
+                    f.is_dir,
+                )
+            })
+            .collect();
+        assert_eq!(reference.len(), 3);
+
+        for split in [1usize, 2, 4, 6] {
+            let mut items: Vec<Item> = Vec::new();
+            for chunk in all.chunks(split) {
+                append_mft_batch_items(chunk.to_vec(), 'C', "users/xxx/", &mut items);
+            }
+            let got: Vec<(String, String, i64, bool)> = items
+                .iter()
+                .map(|i| (i.path.to_string(), i.name.to_string(), i.size, i.is_dir))
+                .collect();
+            assert_eq!(got, reference, "批次切分 {split} 时必须与整卷过滤结果一致");
+            assert_eq!(items.iter().filter(|i| !i.is_dir).count(), 2);
+            assert_eq!(items.iter().filter(|i| i.is_dir).count(), 1);
+
+            let total = aggregate_directory_sizes(&mut items);
+            assert_eq!(total, 30, "聚合口径不能因批处理而改变");
+            assert_eq!(
+                items
+                    .iter()
+                    .find(|i| i.path.as_str() == "C:/users/xxx/sub")
+                    .map(|i| i.size),
+                Some(20)
+            );
+        }
+    }
+
+    /// 缺陷：USN 增量应用阶段（Phase 1/2 的长循环）从不检查取消，取消按钮在
+    /// 增量校验期间完全失效。修复后在批边界上按 cancel.rs 的 generation 语义判断：
+    /// 只取消自己这一代，取消之后新发起的扫描不受影响。
+    #[test]
+    fn usn_cancel_check_honours_generation_batchwise() {
+        // 未领取代号（0）永不取消
+        assert!(!usn_cancelled(0, 0));
+
+        // 领一代并取消它：该代在批边界上立即被判定为取消
+        let cancelled_id = crate::cancel::begin();
+        crate::cancel::request();
+        assert!(usn_cancelled(cancelled_id, 0));
+        assert!(usn_cancelled(cancelled_id, USN_CANCEL_CHECK_BATCH * 3));
+        // 非批边界不查询原子变量（真正的循环会在下一批边界退出）
+        assert!(!usn_cancelled(cancelled_id, 1));
+
+        // 取消之后新发起的扫描不受影响 —— generation 模型的关键语义
+        let fresh_id = crate::cancel::begin();
+        assert!(!usn_cancelled(fresh_id, 0));
+    }
+
+    /// USN 写入链路里"FRN → 路径还原"的**纯函数**部分。
+    ///
+    /// `apply_one_change` 本身离不开真实卷（`MftScanner::open` 要管理员权限，还要真实
+    /// 改名/删除序列），所以这里测它依赖的纯逻辑：`historical_name` 必须在"改名发生在
+    /// 记录之后"时回退到旧名 —— 否则"父目录当前路径 + 记录里的名字"还原出的删除/改名
+    /// 旧路径会指到一个已经不存在的名字上，那条记录会被当成"路径解析失败"跳过。
+    ///
+    /// `resolve_path_walk` 无法单测：它要 `&MftScanner` 且逐级 `read_single_record`
+    /// （真实卷上的 MFT 读取）。
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn historical_name_rolls_back_rename_after_record() {
+        let mut history: HashMap<u64, Vec<(i64, String)>> = HashMap::new();
+        history.insert(42, vec![(100, String::from("old-name"))]);
+
+        // 记录发生在改名之前：MFT 里已是新名，必须还原成记录当时的旧名
+        assert_eq!(historical_name(42, "new-name", 50, &history), "old-name");
+        // 记录发生在改名之后（含同一条 USN）：MFT 里的名字就是记录时的名字
+        assert_eq!(historical_name(42, "new-name", 100, &history), "new-name");
+        assert_eq!(historical_name(42, "new-name", 150, &history), "new-name");
+
+        // 同一 FRN 改名多次：取"最早一次晚于 at_usn"的旧名，即该时刻的真实名字
+        let mut multi: HashMap<u64, Vec<(i64, String)>> = HashMap::new();
+        multi.insert(7, vec![(100, String::from("n0")), (200, String::from("n1"))]);
+        assert_eq!(historical_name(7, "n2", 50, &multi), "n0");
+        assert_eq!(historical_name(7, "n2", 150, &multi), "n1");
+        assert_eq!(historical_name(7, "n2", 250, &multi), "n2");
+
+        // 没有改名历史：直接用 MFT 里的名字
+        assert_eq!(historical_name(9, "as-is", 0, &HashMap::new()), "as-is");
+    }
+    /// 缺陷：CLI 用 `&item.name[..45]` 按**字节**截断，ASCII + 中文混排时第 45
+    /// 个字节可能落在 UTF-8 续字节上，输出表格时直接 panic。
+    /// `truncate_chars` 只能产出合法字符边界，且截断后的字符数与 `{:<50}` 列宽一致。
+    #[test]
+    fn truncate_chars_never_splits_utf8() {
+        // 14 个 ASCII + 40 个中文：14 + 31 = 45，31 % 3 == 1 → 第 45 字节在中文中间
+        let name = format!("{}{}", "a".repeat(14), "中".repeat(40));
+        assert_eq!(name.len(), 134);
+        assert_eq!(name.chars().count(), 54);
+
+        let head = truncate_chars(&name, 45);
+        assert_eq!(head.chars().count(), 45);
+        assert_eq!(head, format!("{}{}", "a".repeat(14), "中".repeat(31)));
+        assert!(head.is_char_boundary(head.len()));
+
+        // CLI 的展示形态：45 个字符 + "..."，共 48 个字符（列宽 50 内）
+        let shown = format!("{}...", head);
+        assert_eq!(shown.chars().count(), 48);
+
+        // 不足 / 正好等于上限时原样返回；超过时只保留上限个字符
+        assert_eq!(truncate_chars("短名.txt", 45), "短名.txt");
+        assert_eq!(truncate_chars(&"x".repeat(45), 45), "x".repeat(45));
+        assert_eq!(truncate_chars(&"x".repeat(46), 45), "x".repeat(45));
+
+        // 4 字节字符（emoji）同样不能被切坏
+        let emoji = format!("{}🗂", "y".repeat(44));
+        assert_eq!(truncate_chars(&emoji, 45), emoji);
+        assert_eq!(truncate_chars(&format!("{}🗂", "y".repeat(45)), 45), "y".repeat(45));
     }
 
     #[test]
