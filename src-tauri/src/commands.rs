@@ -286,6 +286,10 @@ pub async fn scan_directory_paged(
         push_history(&state, &path, view.total_size, view.items().len());
     }
 
+    // 目录级历史：距上次捕获超过阈值（6 小时，见 disk_cache 的常量）就在后台补一份。
+    // 放在返回前挂上，但它本身不阻塞返回：判定失败/捕获失败都只写 diag。
+    maybe_auto_capture_dir_history(&path);
+
     Ok(ScanPageResponse {
         items: page_items,
         total_items,
@@ -781,6 +785,99 @@ pub fn delete_snapshot(id: i64) -> Result<(), String> {
     flashdir::disk_cache::DiskCache::instance()
         .delete_snapshot(id)
         .map_err(|e| format!("删除快照失败: {}", e))
+}
+
+// ─── 目录级历史（"一个月里哪些文件夹变大了"）────────────────
+
+/// 扫描成功后的目录级自动快照（fire-and-forget，失败只写 diag）。
+///
+/// 三个约束决定了这么做：
+/// 1. 判定与占位在 begin_auto_capture 里一次加锁完成，翻页 / 重复扫描不会重复抓；
+/// 2. 聚合与写库放到阻塞线程池，且**重新从内存缓存取 Arc**（同一次扫描刚写入，零拷贝）：
+///    既不让扫描返回等它，也不 clone 百万级 items（几百 MB）；
+/// 3. 任何失败只写一条 diag —— 目录历史是附加值，绝不能影响扫描本身。
+fn maybe_auto_capture_dir_history(path: &str) {
+    let cache = flashdir::disk_cache::DiskCache::instance();
+    let Some(root) = cache.begin_auto_capture(path) else {
+        return;
+    };
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let Some(items) = flashdir::scan::get_cached_items(&root) else {
+            flashdir::diag::log_line(&format!(
+                "[dir-history] 自动快照跳过：内存缓存里没有 {root} 的扫描结果"
+            ));
+            return;
+        };
+        match cache.capture(&root, items.as_slice()) {
+            Ok(id) => flashdir::diag::log_line(&format!(
+                "[dir-history] 自动快照完成: {root} -> id {id}"
+            )),
+            Err(e) => flashdir::diag::log_line(&format!(
+                "[dir-history] 自动快照失败（不影响扫描）: {root}: {e:#}"
+            )),
+        }
+    });
+}
+
+/// 手动记录一份目录级快照（只从后端内存缓存读，避免前端回传全量 items）。
+///
+/// 与 save_snapshot_from_cache 的区别：那份存全量文件条目（几百 MB/份、30 天 TTL），
+/// 这份只存"每个目录的聚合大小"（几 MB/份），才可能覆盖一个月以上。
+#[command]
+pub async fn dir_history_capture(path: String) -> Result<i64, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let items = flashdir::scan::get_cached_items(&path)
+            .ok_or_else(|| format!("内存缓存中不存在 {} 的扫描结果，请重新扫描后再记录", path))?;
+        flashdir::disk_cache::DiskCache::instance()
+            .capture(&path, items.as_slice())
+            .map_err(|e| format!("记录目录级快照失败: {}", e))
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
+}
+
+/// 列出某路径的目录级快照（days = None 表示不按天数过滤）。
+///
+/// 契约是 Vec（不抛错）：读失败时前端应该显示"没有历史"，而不是整块界面报错；
+/// 真实原因写进 diag。
+#[command]
+pub fn dir_history_list(
+    path: String,
+    days: Option<u32>,
+) -> Vec<flashdir::disk_cache::DirSnapshotInfo> {
+    match flashdir::disk_cache::DiskCache::instance().list(&path, days) {
+        Ok(list) => list,
+        Err(e) => {
+            flashdir::diag::log_line(&format!("[dir-history] 列出目录级快照失败: {e:#}"));
+            Vec::new()
+        }
+    }
+}
+
+/// 对比两份目录级快照（limit 默认 200 / 上限 1000）。
+///
+/// 解码两份几 MB 的聚合表 + 分类是 CPU 活，放阻塞线程池。
+/// path 只用于日志上下文：真正决定对比范围的是两份快照自己的 scan_path
+/// （不一致时 diff 直接报错，避免把两个不同根的相对路径混着比）。
+#[command]
+pub async fn dir_history_diff(
+    path: String,
+    from_id: i64,
+    to_id: i64,
+    limit: Option<usize>,
+) -> Result<flashdir::disk_cache::DirHistoryDiff, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        flashdir::disk_cache::DiskCache::instance()
+            .diff(from_id, to_id, limit)
+            .map_err(|e| {
+                flashdir::diag::log_line(&format!(
+                    "[dir-history] 对比 {path} 的快照 {from_id} -> {to_id} 失败: {e:#}"
+                ));
+                format!("对比目录级快照失败: {}", e)
+            })
+    })
+    .await
+    .map_err(|e| format!("任务执行失败: {}", e))?
 }
 
 // ─── 全局文件搜索 ──────────────────────────────────────────

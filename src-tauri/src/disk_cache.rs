@@ -1,7 +1,9 @@
 use anyhow::Result;
+use chrono::Datelike;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -732,6 +734,32 @@ impl DiskCache {
             [],
         )?;
 
+        // ── 目录级快照（每个目录的聚合大小）──
+        //
+        // 与上面的 snapshots **并存，不迁移老数据**：snapshots 存的是全量文件条目
+        // （bincode(Vec<Item>)，310 万条约几百 MB/份）+ 30 天 TTL + 每路径 50 份，
+        // 一个月日更在物理上不可能；这张表每条只存"每个目录的聚合大小"，
+        // 一份几 MB，才留得下 30 天以上（分层保留见 DIR_* 常量与 retention_plan）。
+        //
+        // 两张表的 id 序列彼此独立，前端不要混用快照 id 与目录快照 id。
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS dir_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_path TEXT NOT NULL,
+                scan_time INTEGER NOT NULL,
+                total_size INTEGER NOT NULL,
+                dir_count INTEGER NOT NULL,
+                file_count INTEGER NOT NULL,
+                data BLOB NOT NULL
+            )",
+            [],
+        )?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_dir_snapshots_path_time
+             ON dir_snapshots(scan_path, scan_time DESC)",
+            [],
+        )?;
+
         // ── 全局搜索索引连接：与目录缓存分离的**第二条**连接 ──
         //
         // 建表只在下面这一处执行一次（两条连接共享同一 DB 文件，表是库级对象，
@@ -773,6 +801,11 @@ impl DiskCache {
         };
 
         cache.cleanup_old_entries()?;
+        // 目录级快照的分层保留：进程长期不用的路径也要随年龄降采样，
+        // 否则"每路径 60 份"只会对最近被扫描过的路径生效。失败不影响启动（缓存可重建）。
+        if let Err(e) = cache.prune() {
+            eprintln!("[FlashDir] 目录级快照保留策略清理失败（不影响启动）: {e:#}");
+        }
 
         Ok(cache)
     }
@@ -1948,6 +1981,62 @@ pub struct SnapshotInfo {
     pub dir_count: usize,
 }
 
+/// 目录级快照的元信息（IPC 契约，字段名 camelCase）。
+///
+/// 与 SnapshotInfo 的区别：没有 total_size_formatted（展示层自己格式化），
+/// 且 dir_count 不含扫描根（与 ScanPageResponse.dirCount 同口径）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirSnapshotInfo {
+    pub id: i64,
+    /// 归一化后的扫描根（正斜杠、与磁盘大小写一致）
+    pub scan_path: String,
+    /// Unix 秒
+    pub scan_time: i64,
+    pub total_size: i64,
+    pub dir_count: usize,
+    pub file_count: usize,
+}
+
+/// 一个目录在两个快照之间的变化（IPC 契约）。
+///
+/// path 一律是**绝对路径**：前端要直接展示与下钻，不希望在渲染时再拼前缀
+/// （拼错一次就会显示成相对路径，用户点进去是另一个目录）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirDelta {
+    pub path: String,
+    pub from_size: i64,
+    pub to_size: i64,
+    /// to_size - from_size
+    pub delta: i64,
+    pub from_files: u32,
+    pub to_files: u32,
+}
+
+/// 两份目录级快照的差异（IPC 契约，字段名 camelCase）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirHistoryDiff {
+    pub from_id: i64,
+    pub to_id: i64,
+    pub from_time: i64,
+    pub to_time: i64,
+    pub from_total_size: i64,
+    pub to_total_size: i64,
+    pub net_change: i64,
+    pub dir_count_from: usize,
+    pub dir_count_to: usize,
+    /// 两侧都有且 delta != 0，按 |delta| 降序（截断到 limit）
+    pub grown: Vec<DirDelta>,
+    /// 同上，delta < 0，按 |delta| 降序（截断到 limit）
+    pub shrunk: Vec<DirDelta>,
+    /// 只有 to 侧有；已按"最上层"收敛，各取前 100
+    pub added: Vec<DirDelta>,
+    /// 只有 from 侧有；同上
+    pub removed: Vec<DirDelta>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CacheStats {
@@ -1958,6 +2047,671 @@ pub struct CacheStats {
     pub oldest_entry_timestamp: Option<i64>,
     /// 磁盘缓存是否可用（false = 初始化失败，已降级为无缓存模式）
     pub enabled: bool,
+}
+
+// ─── 目录级历史：目录级快照（dir_snapshots）──────────────────────────
+
+/// 落盘形态的一行：一个目录的**递归**聚合（相对 scan_path 的路径，根为 ""）。
+///
+/// rel_path 必须是相对路径：同一目录的多次快照因此能共用前缀，一份 30 万目录的
+/// 快照从十几 MB 降到几 MB；存绝对路径除了更大，还得在每次 diff 时重新剥前缀。
+/// 它不是 IPC 契约（对外是 DirSnapshotInfo / DirDelta），改字段不用通知前端。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirRow {
+    pub rel_path: String,
+    /// 该目录下所有文件的字节数之和（递归；不含目录条目自身的大小）
+    pub size: i64,
+    /// 该目录下所有文件的个数（递归）
+    pub files: u32,
+}
+
+/// 自动捕获目录级快照的最小间隔（6 小时）。
+///
+/// 来源：产品口径"一天最多 4 份"。7 天全留 ≈ 28 份 + 7–30 天日更 23 份 +
+/// 30–365 天月更 11 份 ≈ 62 份，正好贴着"每路径 60 份"的兜底上限：
+/// 间隔再小，长历史会被兜底挤掉；再大，"哪些文件夹变大了"的时间分辨率就太粗。
+pub const DIR_SNAPSHOT_MIN_INTERVAL_SECS: i64 = 6 * 60 * 60;
+
+const SECS_PER_DAY: i64 = 24 * 60 * 60;
+/// 最近 7 天：全部保留
+const DIR_KEEP_ALL_AGE_SECS: i64 = 7 * SECS_PER_DAY;
+/// 7–30 天：每天（UTC 日历日）保留最新一份
+const DIR_DAILY_AGE_SECS: i64 = 30 * SECS_PER_DAY;
+/// 30–365 天：每月（UTC 日历月）保留最新一份；更老的直接删
+const DIR_MAX_AGE_SECS: i64 = 365 * SECS_PER_DAY;
+/// 每路径份数兜底：分层之外再按"从新到旧"硬砍到这个数
+pub const DIR_SNAPSHOT_MAX_PER_PATH: usize = 60;
+/// 每路径**字节**兜底（128 MB）。
+///
+/// 分层保留只按份数限流，但一份的体积随目录数增长：整盘约 30 万目录 ≈ 13 MB，
+/// 60 份就是 700+ MB —— 一个"帮用户省磁盘"的工具自己吃掉 0.7 GB 说不过去。
+/// 128 MB ≈ 10 份整盘快照，仍覆盖"最近 7 天全留 + 若干日更/月更"的常用场景。
+pub const DIR_SNAPSHOT_MAX_BYTES_PER_PATH: i64 = 128 * 1024 * 1024;
+/// 列表接口的硬上限：即使前端要 3650 天，也不把整张表一次吐出去
+const DIR_LIST_MAX_ROWS: usize = 500;
+/// diff 的默认 / 最大条数
+const DIR_DIFF_DEFAULT_LIMIT: usize = 200;
+const DIR_DIFF_MAX_LIMIT: usize = 1000;
+/// added / removed 各取前 100（已按"最上层"收敛过，正常远小于这个数）
+const DIR_DIFF_SIDE_LIMIT: usize = 100;
+
+/// 归一化扫描根：正斜杠、去 Win32 长路径前缀、去尾斜杠。
+///
+/// 盘符根 "C:/" 的尾斜杠**必须保留**：Windows 上 "C:" 表示"C 盘的当前目录"，
+/// 与 "C:\\" 语义不同，去掉会把整盘快照写到另一个键上。
+fn normalize_scan_root(path: &str) -> String {
+    let mut s = path.trim().replace('\\', "/");
+    if s.starts_with("//?/") || s.starts_with("//./") {
+        s = s[4..].to_string();
+    }
+    while s.len() > 3 && s.ends_with('/') {
+        s.pop();
+    }
+    s
+}
+
+/// 目录级快照在库里的键：归一化 + canonicalize（大小写 / 短名与磁盘一致）。
+///
+/// 必须 canonicalize：scan_directory_view 的 view.path 有时是用户原始输入
+/// （例如 "c:/users"），而条目路径来自 MFT（"C:/Users"）；不统一就会剥不出相对
+/// 路径，快照变成一份空表。canonicalize 失败（目录已不存在）时退回纯文本归一化，
+/// 这样"路径不存在也能对比历史"。
+pub fn dir_scan_root(path: &str) -> String {
+    let normalized = normalize_scan_root(path);
+    match std::fs::canonicalize(&normalized) {
+        Ok(p) => normalize_scan_root(&p.to_string_lossy()),
+        Err(_) => normalized,
+    }
+}
+
+/// 扫描根 → 条目路径前缀（"C:/Users" → "C:/Users/"；"C:/" → "C:/"）
+fn dir_root_prefix(root: &str) -> String {
+    if root.ends_with('/') {
+        root.to_string()
+    } else {
+        format!("{}/", root)
+    }
+}
+
+/// rel_path → 绝对路径（前端直接展示 / 下钻）。
+fn join_scan_path(root: &str, rel: &str) -> String {
+    if rel.is_empty() {
+        return root.to_string();
+    }
+    if root.ends_with('/') {
+        format!("{}{}", root, rel)
+    } else {
+        format!("{}/{}", root, rel)
+    }
+}
+
+/// 父目录的相对路径；顶层目录的父是根（""），返回 None。
+fn parent_rel(rel: &str) -> Option<&str> {
+    rel.rfind('/').map(|i| &rel[..i])
+}
+
+/// rel_path 的深度（根 "" 为 0，顶层目录为 1）。用于"由深到浅"合并。
+fn rel_depth(rel: &str) -> usize {
+    if rel.is_empty() {
+        0
+    } else {
+        rel.bytes().filter(|b| *b == b'/').count() + 1
+    }
+}
+
+/// 把一份扫描结果压成"每个目录的递归大小 / 文件数"。
+///
+/// 返回 (rows, total_size, dir_count, file_count)：
+/// - rows 含根（rel_path = ""），并按 rel_path 升序（bincode 输出因此是确定的）；
+/// - dir_count **不含根**，与 ScanPageResponse.dirCount 同口径（根不是 items 里的一条）；
+/// - total_size = 根行的大小 = 全部文件大小之和。
+///
+/// 复杂度：先按"文件的直接父目录"做一次聚合，再由深到浅把子目录累加到父目录。
+/// 不用"每个文件逐级向上累加"（300 万文件 × 深度 5 = 1500 万次哈希），
+/// 而是 300 万次 + 30 万次合并。
+fn aggregate_dir_rows(root: &str, items: &[Item]) -> (Vec<DirRow>, i64, usize, usize) {
+    let prefix = dir_root_prefix(root);
+    // 键借用 item.path 的切片：不为每一层路径分配 String
+    let mut acc: HashMap<&str, (i64, u32)> = HashMap::new();
+    acc.insert("", (0, 0));
+
+    for item in items {
+        let Some(rel) = item.path.as_str().strip_prefix(prefix.as_str()) else {
+            continue;
+        };
+        if item.is_dir {
+            // 空目录也要留一行：否则"上次没有、这次有"的判定会漏掉空目录
+            if !rel.is_empty() {
+                acc.entry(rel).or_insert((0, 0));
+            }
+            continue;
+        }
+        let parent = parent_rel(rel).unwrap_or("");
+        let entry = acc.entry(parent).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(item.size.max(0));
+        entry.1 = entry.1.saturating_add(1);
+    }
+
+    // 目录条目理应覆盖所有父目录；万一上游只给了部分（例如过滤后的 items），
+    // 这里补出缺失的祖先，否则那部分大小会在向上合并时静默丢失。
+    for rel in acc.keys().copied().collect::<Vec<&str>>() {
+        let mut p = rel;
+        while let Some(i) = p.rfind('/') {
+            p = &p[..i];
+            acc.entry(p).or_insert((0, 0));
+        }
+    }
+
+    // 由深到浅：子目录的聚合先成型，再一次性加到父目录上
+    let mut rows: Vec<(&str, i64, u32)> = acc.iter().map(|(k, v)| (*k, v.0, v.1)).collect();
+    rows.sort_unstable_by(|a, b| rel_depth(b.0).cmp(&rel_depth(a.0)).then_with(|| a.0.cmp(b.0)));
+
+    let mut index: HashMap<&str, usize> = HashMap::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        index.insert(row.0, i);
+    }
+
+    let mut totals: Vec<(i64, u32)> = rows.iter().map(|r| (r.1, r.2)).collect();
+    for i in 0..rows.len() {
+        let rel = rows[i].0;
+        if rel.is_empty() {
+            continue;
+        }
+        let parent = parent_rel(rel).unwrap_or("");
+        if let Some(&pi) = index.get(parent) {
+            totals[pi].0 = totals[pi].0.saturating_add(totals[i].0);
+            totals[pi].1 = totals[pi].1.saturating_add(totals[i].1);
+        }
+    }
+
+    let mut out: Vec<DirRow> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| DirRow {
+            rel_path: row.0.to_string(),
+            size: totals[i].0,
+            files: totals[i].1,
+        })
+        .collect();
+    out.sort_unstable_by(|a, b| a.rel_path.cmp(&b.rel_path));
+
+    let root_idx = index.get("").copied();
+    let total_size = root_idx.map(|i| totals[i].0).unwrap_or(0);
+    let file_count = root_idx.map(|i| totals[i].1 as usize).unwrap_or(0);
+    let dir_count = out.iter().filter(|r| !r.rel_path.is_empty()).count();
+    (out, total_size, dir_count, file_count)
+}
+
+/// UTC 日历日序号（跨天边界按 UTC 判定）。
+///
+/// 用 UTC 而不是本地时区：判定结果不该随运行环境的时区变（同一份库在两个时区的
+/// 机器上不该删不同的份），而且快照时间本身就是 Unix 秒。时间戳越界时退回"按整天除"，
+/// 保证纯函数永远有确定结果。
+fn utc_day_index(ts: i64) -> i64 {
+    chrono::DateTime::from_timestamp(ts, 0)
+        .map(|d| d.date_naive().num_days_from_ce() as i64)
+        .unwrap_or_else(|| ts.div_euclid(SECS_PER_DAY))
+}
+
+/// UTC 日历月序号（year * 12 + month0）
+fn utc_month_index(ts: i64) -> i32 {
+    match chrono::DateTime::from_timestamp(ts, 0) {
+        Some(d) => d.year() * 12 + d.month0() as i32,
+        None => (ts.div_euclid(SECS_PER_DAY) / 31) as i32,
+    }
+}
+
+/// 分层保留策略（纯函数）：给定某 scan_path 现有的 (id, scan_time)，返回该删的 id。
+///
+/// 判定表（age = now - scan_time，未来时间按 age = 0 处理）：
+/// | age            | 动作                          |
+/// |----------------|-------------------------------|
+/// | <= 7 天        | 全部保留                       |
+/// | 7–30 天        | 每个 UTC 日历日保留最新一份     |
+/// | 30–365 天      | 每个 UTC 日历月保留最新一份     |
+/// | > 365 天       | 删除                          |
+/// 再叠加兜底：保留项按 scan_time 从新到旧只留前 DIR_SNAPSHOT_MAX_PER_PATH 份。
+///
+/// "最新一份"用 (scan_time, id) 降序判定：同一秒写入的多份，id 大的（后写的）更新，
+/// 因此结果不依赖表里行的顺序。
+fn retention_plan(rows: &[(i64, i64)], now: i64) -> Vec<i64> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+
+    let mut sorted: Vec<(i64, i64)> = rows.to_vec();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let mut kept: Vec<(i64, i64)> = Vec::with_capacity(sorted.len());
+    let mut day_seen: HashSet<i64> = HashSet::new();
+    let mut month_seen: HashSet<i32> = HashSet::new();
+    for &(id, ts) in &sorted {
+        // 未来时间（时钟回拨 / 手工导入的库）按"最新"处理，绝不能被当成过期删掉
+        let age = now.saturating_sub(ts).max(0);
+        if age <= DIR_KEEP_ALL_AGE_SECS {
+            kept.push((id, ts));
+        } else if age <= DIR_DAILY_AGE_SECS {
+            if day_seen.insert(utc_day_index(ts)) {
+                kept.push((id, ts));
+            }
+        } else if age <= DIR_MAX_AGE_SECS {
+            if month_seen.insert(utc_month_index(ts)) {
+                kept.push((id, ts));
+            }
+        }
+    }
+
+    // kept 已是"从新到旧"，超出兜底的尾部（最旧的那些）一并删除
+    let survivor: HashSet<i64> = kept
+        .iter()
+        .take(DIR_SNAPSHOT_MAX_PER_PATH)
+        .map(|(id, _)| *id)
+        .collect();
+    let mut victims: Vec<i64> = rows
+        .iter()
+        .map(|(id, _)| *id)
+        .filter(|id| !survivor.contains(id))
+        .collect();
+    victims.sort_unstable();
+    victims
+}
+
+/// 字节闸门（纯函数）：给定 (id, scan_time, 字节数) 与上限，返回该删的 id。
+///
+/// 与分层保留正交：那条管"留多久"，这条管"总共占多少"。按 (scan_time, id) 从新到旧累加，
+/// 超过上限的从这里往后全删。`keep_id`（刚写入的那份）即使本身超限也不删 ——
+/// 宁可这一瞬超一点点，也不能让 capture 返回一个立刻失效的 id。
+fn byte_budget_plan(rows: &[(i64, i64, i64)], max_bytes: i64, keep_id: Option<i64>) -> Vec<i64> {
+    if rows.is_empty() || max_bytes <= 0 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(i64, i64, i64)> = rows.to_vec();
+    sorted.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+
+    let mut used: i64 = 0;
+    let mut victims: Vec<i64> = Vec::new();
+    for (id, _, bytes) in sorted {
+        let bytes = bytes.max(0);
+        if Some(id) == keep_id {
+            used = used.saturating_add(bytes);
+            continue;
+        }
+        if used.saturating_add(bytes) > max_bytes {
+            victims.push(id);
+        } else {
+            used = used.saturating_add(bytes);
+        }
+    }
+    // 与 retention_plan 保持同一约定：返回的 id 升序，便于断言与逐条删除的确定性
+    victims.sort_unstable();
+    victims
+}
+
+/// 目录级 diff 的纯函数实现（不碰数据库，便于直接单测）。
+///
+/// 语义：以 rel_path 为键做并集。
+/// - 两侧都有且 delta != 0 → grown（delta > 0）/ shrunk（delta < 0）；
+/// - 只有 to → added；只有 from → removed。
+///
+/// **added/removed 必须按"最上层"收敛**：目录树是嵌套的，删掉一个 node_modules
+/// 会连带几千个后代一起消失，逐条上报会把榜单刷成几千行噪音。判据是"父目录在另一侧
+/// 存在过"（= 这条不是跟着父目录一起新增/消失的），只有这种才算最上层。
+fn diff_dir_rows(
+    from: &DirSnapshotInfo,
+    from_rows: &[DirRow],
+    to: &DirSnapshotInfo,
+    to_rows: &[DirRow],
+    limit: usize,
+) -> DirHistoryDiff {
+    let from_map: HashMap<&str, &DirRow> = from_rows
+        .iter()
+        .map(|r| (r.rel_path.as_str(), r))
+        .collect();
+    let to_map: HashMap<&str, &DirRow> = to_rows
+        .iter()
+        .map(|r| (r.rel_path.as_str(), r))
+        .collect();
+    let from_root = from.scan_path.as_str();
+    let to_root = to.scan_path.as_str();
+
+    let mut grown: Vec<DirDelta> = Vec::new();
+    let mut shrunk: Vec<DirDelta> = Vec::new();
+    for row in to_rows {
+        let Some(old) = from_map.get(row.rel_path.as_str()) else {
+            continue;
+        };
+        let delta = row.size - old.size;
+        if delta == 0 {
+            continue;
+        }
+        let item = DirDelta {
+            path: join_scan_path(to_root, &row.rel_path),
+            from_size: old.size,
+            to_size: row.size,
+            delta,
+            from_files: old.files,
+            to_files: row.files,
+        };
+        if delta > 0 {
+            grown.push(item);
+        } else {
+            shrunk.push(item);
+        }
+    }
+    grown.sort_unstable_by(|a, b| b.delta.cmp(&a.delta).then_with(|| a.path.cmp(&b.path)));
+    shrunk.sort_unstable_by(|a, b| a.delta.cmp(&b.delta).then_with(|| a.path.cmp(&b.path)));
+    grown.truncate(limit);
+    shrunk.truncate(limit);
+
+    let mut added: Vec<DirDelta> = to_rows
+        .iter()
+        .filter(|r| !from_map.contains_key(r.rel_path.as_str()))
+        .filter(|r| match parent_rel(&r.rel_path) {
+            None => true,
+            Some(p) => from_map.contains_key(p),
+        })
+        .map(|r| DirDelta {
+            path: join_scan_path(to_root, &r.rel_path),
+            from_size: 0,
+            to_size: r.size,
+            delta: r.size,
+            from_files: 0,
+            to_files: r.files,
+        })
+        .collect();
+    added.sort_unstable_by(|a, b| b.delta.cmp(&a.delta).then_with(|| a.path.cmp(&b.path)));
+    added.truncate(DIR_DIFF_SIDE_LIMIT);
+
+    let mut removed: Vec<DirDelta> = from_rows
+        .iter()
+        .filter(|r| !to_map.contains_key(r.rel_path.as_str()))
+        .filter(|r| match parent_rel(&r.rel_path) {
+            None => true,
+            Some(p) => to_map.contains_key(p),
+        })
+        .map(|r| DirDelta {
+            path: join_scan_path(from_root, &r.rel_path),
+            from_size: r.size,
+            to_size: 0,
+            delta: -r.size,
+            from_files: r.files,
+            to_files: 0,
+        })
+        .collect();
+    // delta 全是负数：升序即 |delta| 降序
+    removed.sort_unstable_by(|a, b| a.delta.cmp(&b.delta).then_with(|| a.path.cmp(&b.path)));
+    removed.truncate(DIR_DIFF_SIDE_LIMIT);
+
+    DirHistoryDiff {
+        from_id: from.id,
+        to_id: to.id,
+        from_time: from.scan_time,
+        to_time: to.scan_time,
+        from_total_size: from.total_size,
+        to_total_size: to.total_size,
+        net_change: to.total_size - from.total_size,
+        dir_count_from: from.dir_count,
+        dir_count_to: to.dir_count,
+        grown,
+        shrunk,
+        added,
+        removed,
+    }
+}
+
+/// 进程内"最近一次自动捕获尝试"的时间（按 scan_path）。
+///
+/// 库里只记"已经写成功的快照"：捕获失败、或捕获正在进行时，表里查不到任何痕迹，
+/// 于是每次翻页都会重新触发一次（一次失败就是一次 3.1M 条目的聚合 + 失败日志）。
+/// 这里按路径记下尝试时间，失败也算一次尝试，6 小时内不再重试。
+static AUTO_CAPTURE_ATTEMPTS: OnceLock<Mutex<HashMap<String, i64>>> = OnceLock::new();
+
+fn auto_capture_attempts() -> &'static Mutex<HashMap<String, i64>> {
+    AUTO_CAPTURE_ATTEMPTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 目录级历史（dir-history）的读写。与 snapshots 那套并存，互不影响。
+impl DiskCache {
+    /// 记录一份目录级快照，返回 id。data 列只存"每个目录的聚合大小"。
+    pub fn capture(&self, path: &str, items: &[Item]) -> Result<i64> {
+        let root = dir_scan_root(path);
+        let (rows, total_size, dir_count, file_count) = aggregate_dir_rows(&root, items);
+        let data = bincode::serialize(&rows)?;
+        let now = chrono::Utc::now().timestamp();
+
+        let mut guard = self.conn.lock();
+        let conn = guard.as_mut().ok_or_else(Self::disabled_err)?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO dir_snapshots
+             (scan_path, scan_time, total_size, dir_count, file_count, data)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                &root,
+                now,
+                total_size,
+                dir_count as i64,
+                file_count as i64,
+                data,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        // 同一路径立刻按分层保留清一次；刚写的这份是最新一份，显式保护，
+        // 避免"时钟回拨导致它不是最大值"时把自己删掉。
+        Self::prune_path(&tx, &root, now, Some(id))?;
+        tx.commit()?;
+        Ok(id)
+    }
+
+    /// 某路径的目录级快照列表（scan_time 从新到旧）。
+    ///
+    /// days = None（或 0）表示不按天数过滤；有值时只返回现在往前 days 天内的快照。
+    pub fn list(&self, path: &str, days: Option<u32>) -> Result<Vec<DirSnapshotInfo>> {
+        let root = dir_scan_root(path);
+        let now = chrono::Utc::now().timestamp();
+        let cutoff = days
+            .filter(|d| *d > 0)
+            .map(|d| now - (d as i64) * SECS_PER_DAY)
+            .unwrap_or(i64::MIN);
+
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().ok_or_else(Self::disabled_err)?;
+        let mut stmt = conn.prepare(
+            "SELECT id, scan_path, scan_time, total_size, dir_count, file_count
+             FROM dir_snapshots
+             WHERE scan_path = ?1 AND scan_time >= ?2
+             ORDER BY scan_time DESC, id DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(
+            params![root, cutoff, DIR_LIST_MAX_ROWS as i64],
+            |row| {
+                Ok(DirSnapshotInfo {
+                    id: row.get(0)?,
+                    scan_path: row.get(1)?,
+                    scan_time: row.get(2)?,
+                    total_size: row.get(3)?,
+                    dir_count: row.get::<_, i64>(4)?.max(0) as usize,
+                    file_count: row.get::<_, i64>(5)?.max(0) as usize,
+                })
+            },
+        )?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
+    /// 读取一份目录级快照（元信息 + 目录行）。不存在 / 解码失败 → None。
+    fn load(&self, id: i64) -> Option<(DirSnapshotInfo, Vec<DirRow>)> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref()?;
+        let row: Option<(i64, String, i64, i64, i64, i64, Vec<u8>)> = conn
+            .query_row(
+                "SELECT id, scan_path, scan_time, total_size, dir_count, file_count, data
+                 FROM dir_snapshots WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()
+            .ok()
+            .flatten();
+        let (id, scan_path, scan_time, total_size, dir_count, file_count, data) = row?;
+        let rows = bincode::deserialize::<Vec<DirRow>>(&data).ok()?;
+        Some((
+            DirSnapshotInfo {
+                id,
+                scan_path,
+                scan_time,
+                total_size,
+                dir_count: dir_count.max(0) as usize,
+                file_count: file_count.max(0) as usize,
+            },
+            rows,
+        ))
+    }
+
+    /// 对比两份目录级快照（limit 默认 200，上限 1000）。
+    ///
+    /// 两份快照必须来自同一个 scan_path：不同路径的相对路径没有可比性，
+    /// 强行对比会给出"全删全加"的荒谬结果，因此这里直接报错。
+    pub fn diff(
+        &self,
+        from_id: i64,
+        to_id: i64,
+        limit: Option<usize>,
+    ) -> Result<DirHistoryDiff> {
+        let (from, from_rows) = self
+            .load(from_id)
+            .ok_or_else(|| anyhow::anyhow!("目录级快照 {} 不存在", from_id))?;
+        let (to, to_rows) = self
+            .load(to_id)
+            .ok_or_else(|| anyhow::anyhow!("目录级快照 {} 不存在", to_id))?;
+        if from.scan_path != to.scan_path {
+            anyhow::bail!(
+                "两份目录级快照的扫描路径不同（{} vs {}），无法对比",
+                from.scan_path,
+                to.scan_path
+            );
+        }
+        let limit = limit
+            .unwrap_or(DIR_DIFF_DEFAULT_LIMIT)
+            .clamp(1, DIR_DIFF_MAX_LIMIT);
+        Ok(diff_dir_rows(&from, &from_rows, &to, &to_rows, limit))
+    }
+
+    /// 对所有 scan_path 跑一遍分层保留，返回删除的份数。
+    ///
+    /// 启动时清一次：进程长期不再访问的路径同样会随年龄降采样，
+    /// 否则"每路径 60 份"只对最近被扫描过的路径生效。
+    pub fn prune(&self) -> Result<usize> {
+        let guard = self.conn.lock();
+        let conn = guard.as_ref().ok_or_else(Self::disabled_err)?;
+        let paths: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT DISTINCT scan_path FROM dir_snapshots")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.filter_map(|r| r.ok()).collect()
+        };
+        let now = chrono::Utc::now().timestamp();
+        let mut removed = 0usize;
+        for path in paths {
+            removed += Self::prune_path(conn, &path, now, None)?;
+        }
+        Ok(removed)
+    }
+
+    /// 单一路径的分层保留（capture / prune 共用）。keep_id 保护刚写入的那一份。
+    fn prune_path(
+        conn: &Connection,
+        path: &str,
+        now: i64,
+        keep_id: Option<i64>,
+    ) -> Result<usize> {
+        // 一次查出 (id, scan_time, data 字节数)：字节闸门要用第三列，避免二次查表
+        let rows: Vec<(i64, i64, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, scan_time, LENGTH(data) FROM dir_snapshots WHERE scan_path = ?1",
+            )?;
+            let iter = stmt.query_map(params![path], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                ))
+            })?;
+            iter.filter_map(|r| r.ok()).collect()
+        };
+
+        let age_rows: Vec<(i64, i64)> = rows.iter().map(|(id, ts, _)| (*id, *ts)).collect();
+        let mut victims = retention_plan(&age_rows, now);
+        if let Some(keep) = keep_id {
+            victims.retain(|id| *id != keep);
+        }
+
+        // 字节闸门只看"分层保留之后还能活下来"的那批：已经被判死的不要再参与预算，
+        // 否则同一份会被两条规则重复计算，把本该保留的旧快照误删。
+        let dying: HashSet<i64> = victims.iter().copied().collect();
+        let survivors: Vec<(i64, i64, i64)> = rows
+            .iter()
+            .filter(|(id, _, _)| !dying.contains(id))
+            .copied()
+            .collect();
+        let mut byte_victims: Vec<i64> =
+            byte_budget_plan(&survivors, DIR_SNAPSHOT_MAX_BYTES_PER_PATH, keep_id);
+        victims.append(&mut byte_victims);
+
+        for id in &victims {
+            conn.execute("DELETE FROM dir_snapshots WHERE id = ?1", params![id])?;
+        }
+        Ok(victims.len())
+    }
+
+    /// 自动捕获的判定 + 占位：返回 Some(归一化扫描根) 表示"这次由调用方去抓一份"。
+    ///
+    /// 判定与占位在同一把锁里完成，所以并发 / 连续翻页时只有一个调用方能拿到 Some。
+    /// 占位只发生在真正决定要抓的时候：库里还有新鲜快照（未到期）时提前返回、绝不写占位，
+    /// 否则这次白跑的检查会把"真正到期"的时刻往后推最多一个完整周期（6 小时退化成 12 小时）。
+    /// 但"抓过但失败"必须记为一次尝试，否则失败路径会在每次翻页重试。
+    pub fn begin_auto_capture(&self, path: &str) -> Option<String> {
+        let root = dir_scan_root(path);
+        let now = chrono::Utc::now().timestamp();
+        let mut attempts = auto_capture_attempts().lock();
+        if let Some(prev) = attempts.get(&root) {
+            if now.saturating_sub(*prev) < DIR_SNAPSHOT_MIN_INTERVAL_SECS {
+                return None;
+            }
+        }
+        if now.saturating_sub(self.last_capture_time(&root)) < DIR_SNAPSHOT_MIN_INTERVAL_SECS {
+            return None;
+        }
+        attempts.insert(root.clone(), now);
+        // 路径数有限，只在表明显变大时顺手清掉一天前的记录
+        if attempts.len() > 256 {
+            attempts.retain(|_, at| now.saturating_sub(*at) < SECS_PER_DAY);
+        }
+        Some(root)
+    }
+
+    /// 某路径最近一份目录级快照的时间（0 = 还没有）。root 必须是 dir_scan_root 的产物。
+    fn last_capture_time(&self, root: &str) -> i64 {
+        let guard = self.conn.lock();
+        let Some(conn) = guard.as_ref() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT COALESCE(MAX(scan_time), 0) FROM dir_snapshots WHERE scan_path = ?1",
+            params![root],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap_or(0)
+    }
 }
 
 #[cfg(test)]
@@ -4117,5 +4871,504 @@ mod tests {
         ));
         // 相对路径 / 无父目录：保守拒绝
         assert!(!blob_cleanup_is_safe(Path::new("cache_v2.db"), Path::new("blobs")));
+    }
+
+    // ─── 目录级历史（dir_snapshots）──────────────────────────────
+
+    /// 造一条扫描条目（目录条目的 size 恒为 0，与真实扫描一致）。
+    fn dir_item(path: &str, size: i64, is_dir: bool) -> Item {
+        Item {
+            path: CompactString::from(path),
+            name: CompactString::from(""),
+            size,
+            size_formatted: CompactString::new(),
+            is_dir,
+            mtime: 0,
+            atime: 0,
+        }
+    }
+
+    fn dir_row(rel: &str, size: i64, files: u32) -> DirRow {
+        DirRow {
+            rel_path: rel.to_string(),
+            size,
+            files,
+        }
+    }
+
+    /// 固定日期的 UTC 秒：快照测试不能依赖"跑测试的那一天"。
+    fn utc_ts(y: i32, mo: u32, d: u32, h: u32) -> i64 {
+        chrono::NaiveDate::from_ymd_opt(y, mo, d)
+            .and_then(|d| d.and_hms_opt(h, 0, 0))
+            .expect("合法日期")
+            .and_utc()
+            .timestamp()
+    }
+
+    fn snap_meta(id: i64, root: &str, total: i64, dirs: usize) -> DirSnapshotInfo {
+        DirSnapshotInfo {
+            id,
+            scan_path: root.to_string(),
+            scan_time: 0,
+            total_size: total,
+            dir_count: dirs,
+            file_count: 0,
+        }
+    }
+
+    #[test]
+    fn dir_row_bincode_roundtrip_keeps_relative_paths() {
+        let rows = vec![
+            dir_row("", 300, 3),
+            dir_row("node_modules", 200, 2),
+            dir_row("node_modules/foo", 100, 1),
+            dir_row("中文目录", 0, 0),
+        ];
+        let bytes = bincode::serialize(&rows).expect("编码");
+        let back: Vec<DirRow> = bincode::deserialize(&bytes).expect("解码");
+        assert_eq!(back, rows, "根行 / 相对路径 / 中文路径都必须原样往返");
+        // 根行的 rel_path 是空串：bincode 里只有 8 字节长度前缀，
+        // 不会像绝对路径那样把整条根路径重复存一遍（体积就是这个设计的意义）
+        let root_bytes = bincode::serialize(&rows[0]).expect("编码根行");
+        assert_eq!(root_bytes.len(), 8 + 8 + 4, "根行 = u64 长度 + i64 + u32");
+    }
+
+    #[test]
+    fn dir_aggregate_sums_recursively_and_strips_root_prefix() {
+        let root = "C:/flashdir-test/agg";
+        let items = vec![
+            dir_item(&format!("{}/a", root), 0, true),
+            dir_item(&format!("{}/a/b", root), 0, true),
+            dir_item(&format!("{}/a/b/f1.bin", root), 100, false),
+            dir_item(&format!("{}/a/f2.bin", root), 20, false),
+            dir_item(&format!("{}/empty", root), 0, true),
+            // 前缀只差一个字符：必须不匹配（否则会把隔壁目录算进来）
+            dir_item("C:/flashdir-test/agg2/other.bin", 999, false),
+        ];
+        let (rows, total, dirs, files) = aggregate_dir_rows(root, &items);
+        let get = |rel: &str| rows.iter().find(|r| r.rel_path == rel).cloned();
+
+        assert!(
+            rows.iter().all(|r| r.rel_path.is_empty() || !r.rel_path.contains(':')),
+            "落盘必须是相对路径（绝对路径会大一倍以上）"
+        );
+        assert_eq!(get("").expect("含根行").size, 120);
+        assert_eq!(get("a").expect("a").size, 120, "子目录大小要递归累加");
+        assert_eq!(get("a").expect("a").files, 2);
+        assert_eq!(get("a/b").expect("a/b").size, 100);
+        assert_eq!(get("a/b").expect("a/b").files, 1);
+        assert_eq!(
+            get("empty").map(|r| (r.size, r.files)),
+            Some((0, 0)),
+            "空目录也要留一行，否则新增/消失判定会漏掉它"
+        );
+        assert_eq!((total, dirs, files), (120, 3, 2));
+
+        // 按 rel_path 升序：bincode 输出因此是确定的，便于对比与排查
+        let order: Vec<&str> = rows.iter().map(|r| r.rel_path.as_str()).collect();
+        let mut expect = order.clone();
+        expect.sort_unstable();
+        assert_eq!(order, expect);
+    }
+
+    #[test]
+    fn dir_aggregate_handles_drive_root() {
+        // 盘符根 "C:/" 的尾斜杠必须保留，前缀就是它本身
+        let items = vec![
+            dir_item("C:/Users/me.bin", 5, false),
+            dir_item("C:/Windows/win.bin", 7, false),
+        ];
+        let (rows, total, dirs, files) = aggregate_dir_rows("C:/", &items);
+        let get = |rel: &str| rows.iter().find(|r| r.rel_path == rel).cloned();
+        assert_eq!(get("Users").expect("Users").size, 5);
+        assert_eq!(get("Windows").expect("Windows").size, 7);
+        assert_eq!(get("").expect("根").size, 12);
+        assert_eq!((total, dirs, files), (12, 2, 2));
+    }
+
+    #[test]
+    fn dir_diff_classifies_grown_shrunk_added_removed() {
+        let from = snap_meta(1, "C:/r", 100, 2);
+        let to = snap_meta(2, "C:/r", 250, 3);
+        let from_rows = vec![dir_row("", 100, 2), dir_row("a", 60, 1), dir_row("b", 40, 1)];
+        let to_rows = vec![
+            dir_row("", 250, 3),
+            dir_row("a", 200, 2),
+            dir_row("b", 40, 1),
+            dir_row("c", 10, 1),
+        ];
+        let d = diff_dir_rows(&from, &from_rows, &to, &to_rows, 200);
+
+        assert_eq!((d.from_id, d.to_id), (1, 2));
+        assert_eq!(d.net_change, 150);
+        assert_eq!((d.dir_count_from, d.dir_count_to), (2, 3));
+        assert_eq!(
+            d.grown.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
+            vec!["C:/r", "C:/r/a"],
+            "两侧都有且 delta != 0，按 |delta| 降序"
+        );
+        assert_eq!(d.grown[1].delta, 140);
+        assert_eq!((d.grown[1].from_files, d.grown[1].to_files), (1, 2));
+        assert!(d.shrunk.is_empty(), "b 没变、a 变大：不该有小项");
+        assert_eq!(
+            d.added.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
+            vec!["C:/r/c"]
+        );
+        assert_eq!((d.added[0].from_size, d.added[0].to_size), (0, 10));
+        assert_eq!(d.added[0].delta, 10);
+        assert!(d.removed.is_empty());
+        assert!(
+            d.grown.iter().all(|g| g.path.starts_with("C:/")),
+            "对外一律绝对路径"
+        );
+    }
+
+    #[test]
+    fn dir_diff_collapses_added_and_removed_subtrees_to_topmost() {
+        let from = snap_meta(1, "C:/r", 1000, 6);
+        let to = snap_meta(2, "C:/r", 100, 1);
+        // 整棵 node_modules（含两层后代）消失；src 保持不变
+        let from_rows = vec![
+            dir_row("", 1000, 10),
+            dir_row("src", 100, 5),
+            dir_row("node_modules", 900, 9000),
+            dir_row("node_modules/a", 300, 3000),
+            dir_row("node_modules/a/x", 100, 1000),
+            dir_row("node_modules/b", 600, 6000),
+        ];
+        let to_rows = vec![dir_row("", 100, 5), dir_row("src", 100, 5)];
+        let d = diff_dir_rows(&from, &from_rows, &to, &to_rows, 200);
+
+        assert_eq!(
+            d.removed.len(),
+            1,
+            "整棵子树只上报最上层：删一个 node_modules 不能刷屏几千条"
+        );
+        assert_eq!(d.removed[0].path, "C:/r/node_modules");
+        assert_eq!(d.removed[0].delta, -900);
+        assert_eq!(d.removed[0].to_files, 0);
+        assert_eq!(d.shrunk.len(), 1, "根目录变小（900B 没了）");
+        assert_eq!(d.shrunk[0].path, "C:/r");
+
+        // 反方向：整棵新子树同样只报最上层
+        let mut added_rows = to_rows.clone();
+        added_rows.push(dir_row("vendor", 500, 500));
+        added_rows.push(dir_row("vendor/p", 200, 200));
+        added_rows.push(dir_row("vendor/p/q", 100, 100));
+        added_rows.push(dir_row("vendor/z", 200, 200));
+        let d2 = diff_dir_rows(&to, &to_rows, &to, &added_rows, 200);
+        assert_eq!(d2.added.len(), 1, "整棵新子树只上报最上层");
+        assert_eq!(d2.added[0].path, "C:/r/vendor");
+        assert_eq!(d2.added[0].to_size, 500);
+        assert_eq!(d2.added[0].to_files, 500);
+    }
+
+    #[test]
+    fn dir_diff_limit_truncates_to_largest_absolute_delta() {
+        let from = snap_meta(1, "C:/r", 30, 3);
+        let to = snap_meta(2, "C:/r", 95, 3);
+        let from_rows = vec![
+            dir_row("", 30, 3),
+            dir_row("a", 10, 1),
+            dir_row("b", 10, 1),
+            dir_row("c", 10, 1),
+        ];
+        let to_rows = vec![
+            dir_row("", 95, 3),
+            dir_row("a", 20, 1),
+            dir_row("b", 60, 1),
+            dir_row("c", 15, 1),
+        ];
+        let d = diff_dir_rows(&from, &from_rows, &to, &to_rows, 2);
+        assert_eq!(d.grown.len(), 2, "limit 必须生效");
+        assert_eq!(d.grown[0].path, "C:/r", "|delta| 最大的在前");
+        assert_eq!(d.grown[1].path, "C:/r/b");
+        assert_eq!(d.grown[1].delta, 50);
+    }
+
+    /// 前端（GrowthView）已经按契约写好了，字段名一旦漂移就是整块界面空掉。
+    /// 这里把 JSON 键集合钉死：多一个字段无所谓，少一个或改名必须失败。
+    #[test]
+    fn dir_history_json_matches_frontend_contract() {
+        let from = snap_meta(1, "C:/r", 100, 2);
+        let to = snap_meta(2, "C:/r", 250, 3);
+        let from_rows = vec![dir_row("", 100, 2), dir_row("a", 60, 1)];
+        let to_rows = vec![dir_row("", 250, 3), dir_row("a", 200, 2), dir_row("c", 10, 1)];
+        let d = diff_dir_rows(&from, &from_rows, &to, &to_rows, 200);
+
+        let json = serde_json::to_value(&d).expect("序列化 diff");
+        let obj = json.as_object().expect("diff 是对象");
+        for key in [
+            "fromId",
+            "toId",
+            "fromTime",
+            "toTime",
+            "fromTotalSize",
+            "toTotalSize",
+            "netChange",
+            "dirCountFrom",
+            "dirCountTo",
+            "grown",
+            "shrunk",
+            "added",
+            "removed",
+        ] {
+            assert!(obj.contains_key(key), "DirHistoryDiff 缺少字段 {key}");
+        }
+        let delta = obj["grown"][0].as_object().expect("DirDelta 是对象");
+        for key in ["path", "fromSize", "toSize", "delta", "fromFiles", "toFiles"] {
+            assert!(delta.contains_key(key), "DirDelta 缺少字段 {key}");
+        }
+
+        let info = DirSnapshotInfo {
+            id: 7,
+            scan_path: "C:/r".to_string(),
+            scan_time: 1_700_000_000,
+            total_size: 42,
+            dir_count: 3,
+            file_count: 4,
+        };
+        let info_json = serde_json::to_value(&info).expect("序列化 info");
+        let info_obj = info_json.as_object().expect("info 是对象");
+        for key in ["id", "scanPath", "scanTime", "totalSize", "dirCount", "fileCount"] {
+            assert!(info_obj.contains_key(key), "DirSnapshotInfo 缺少字段 {key}");
+        }
+    }
+
+    #[test]
+    fn dir_retention_layers_by_age_with_utc_day_and_month_buckets() {
+        // 固定"现在"：2024-01-15T12:00Z
+        let now = utc_ts(2024, 1, 15, 12);
+        let rows = vec![
+            (1, utc_ts(2024, 1, 15, 10)),  // 2 小时前：全留档
+            (2, utc_ts(2024, 1, 9, 10)),   // 6 天多：仍算"最近 7 天"
+            (3, utc_ts(2024, 1, 8, 11)),   // 7 天 1 小时：日更档，当天最新
+            (4, utc_ts(2024, 1, 8, 9)),    // 同一天更旧 → 删
+            (5, utc_ts(2023, 12, 20, 10)), // 26 天：日更档，另一天 → 留
+            (6, utc_ts(2023, 12, 20, 8)),  // 同一天更旧 → 删
+            (7, utc_ts(2023, 6, 10, 10)),  // 219 天：月更档，当月最新
+            (8, utc_ts(2023, 6, 10, 9)),   // 同月更旧 → 删
+            (9, utc_ts(2023, 5, 1, 10)),   // 259 天：另一月 → 留
+            (10, utc_ts(2022, 12, 1, 10)), // 410 天：> 365 → 删
+        ];
+        assert_eq!(retention_plan(&rows, now), vec![4, 6, 8, 10]);
+    }
+
+    #[test]
+    fn dir_retention_handles_boundaries_and_same_second() {
+        let now = utc_ts(2024, 1, 15, 12);
+        // 恰好 7 天整：仍属于"最近 7 天"，全留
+        assert!(retention_plan(&[(1, now - 7 * SECS_PER_DAY)], now).is_empty());
+        // 跨月边界：11-30 23:00 与 12-01 00:30 属于不同月桶，各留一份
+        let cross_month = vec![
+            (21, utc_ts(2023, 11, 30, 23)),
+            (22, utc_ts(2023, 12, 1, 0)),
+        ];
+        assert!(
+            retention_plan(&cross_month, now).is_empty(),
+            "跨月边界的两份落在不同月桶里，都要留"
+        );
+        // 同一秒的两份：保留 id 更大（后写入）的那份，且结果与输入顺序无关
+        let same = vec![(31, utc_ts(2023, 11, 30, 23)), (32, utc_ts(2023, 11, 30, 23))];
+        assert_eq!(retention_plan(&same, now), vec![31]);
+        let mut reversed = same.clone();
+        reversed.reverse();
+        assert_eq!(retention_plan(&reversed, now), vec![31], "输入顺序不影响结果");
+    }
+
+    #[test]
+    fn dir_retention_empty_single_and_cap() {
+        let now = utc_ts(2024, 1, 15, 12);
+        assert!(retention_plan(&[], now).is_empty(), "空表");
+        assert!(retention_plan(&[(1, now)], now).is_empty(), "唯一一份且很新");
+        assert_eq!(
+            retention_plan(&[(1, now - 400 * SECS_PER_DAY)], now),
+            vec![1],
+            "唯一一份但超过 365 天：仍旧要删（判定表就是这么定的）"
+        );
+
+        // 80 份都在 7 天内（每 2 小时一份）→ 全留档，但兜底只保留最新 60 份
+        let rows: Vec<(i64, i64)> = (0..80)
+            .map(|i| (i as i64 + 1, now - i as i64 * 2 * 3600))
+            .collect();
+        assert_eq!(
+            retention_plan(&rows, now),
+            (61..=80).collect::<Vec<i64>>(),
+            "兜底只留最新 60 份，最旧的 20 份被删"
+        );
+    }
+
+    /// 字节闸门：分层保留只管"留多久"，这条管"总共占多少"。
+    /// 整盘一份约 13 MB，60 份就是 700+ MB —— 没有这道闸门，一个省磁盘的工具自己会吃掉 0.7 GB。
+    #[test]
+    fn dir_snapshot_byte_budget_evicts_oldest_beyond_cap() {
+        let now = utc_ts(2024, 1, 15, 12);
+        let mb = 1024 * 1024i64;
+
+        // 空输入 / 非法上限：不删任何东西
+        assert!(byte_budget_plan(&[], 128 * mb, None).is_empty(), "空表");
+        assert!(byte_budget_plan(&[(1, now, 10 * mb)], 0, None).is_empty(), "上限非正");
+
+        // 5 份 × 30 MB，上限 128 MB：从最新开始累加 30/60/90/120，第 5 份放不下 → 删最旧的
+        let rows: Vec<(i64, i64, i64)> = (1..=5)
+            .map(|i| (i as i64, now - (5 - i as i64) * 3600, 30 * mb))
+            .collect();
+        assert_eq!(byte_budget_plan(&rows, 128 * mb, None), vec![1], "只删最旧的一份");
+
+        // 上限更紧：只放得下 2 份 → 删掉最旧的 3 份（id 1/2/3）
+        assert_eq!(
+            byte_budget_plan(&rows, 64 * mb, None),
+            vec![1, 2, 3],
+            "从最旧开始淘汰"
+        );
+
+        // 刚写入的那份即使单份就超限也必须活着（否则 capture 返回的 id 立刻失效）；
+        // 代价是其余更旧的快照全部被淘汰 —— 这是有意的取舍。
+        assert_eq!(
+            byte_budget_plan(&rows, 1, Some(5)),
+            vec![1, 2, 3, 4],
+            "keep_id 独占预算，旧的全淘汰"
+        );
+        assert_eq!(
+            byte_budget_plan(&rows, 30 * mb, Some(5)),
+            vec![1, 2, 3, 4],
+            "保住 keep_id，其余全淘汰"
+        );
+    }
+
+    #[test]
+    fn dir_snapshot_capture_list_and_diff_roundtrip() {
+        let db = temp_db_path("dir-hist");
+        let cache = DiskCache::open(db.clone()).expect("打开测试库");
+        let root = "C:/flashdir-test/dir-history";
+
+        // A：src 下 1 个文件 100B，根下 big.bin 900B
+        let items_a = vec![
+            dir_item(&format!("{}/src", root), 0, true),
+            dir_item(&format!("{}/src/main.rs", root), 100, false),
+            dir_item(&format!("{}/big.bin", root), 900, false),
+        ];
+        let id_a = cache.capture(root, &items_a).expect("捕获 A");
+
+        // B：big.bin 涨到 5000B，并新出现 node_modules（里面 300B）
+        let items_b = vec![
+            dir_item(&format!("{}/src", root), 0, true),
+            dir_item(&format!("{}/src/main.rs", root), 100, false),
+            dir_item(&format!("{}/big.bin", root), 5000, false),
+            dir_item(&format!("{}/node_modules", root), 0, true),
+            dir_item(&format!("{}/node_modules/dep.js", root), 300, false),
+        ];
+        let id_b = cache.capture(root, &items_b).expect("捕获 B");
+        assert!(id_b > id_a);
+
+        let list = cache.list(root, None).expect("列出快照");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, id_b, "最新的在前");
+        assert_eq!(list[0].total_size, 5400);
+        assert_eq!(list[0].dir_count, 2, "src + node_modules，根不算");
+        assert_eq!(list[0].file_count, 3);
+        assert_eq!(list[1].id, id_a);
+
+        let d = cache.diff(id_a, id_b, None).expect("对比两份快照");
+        assert_eq!((d.from_id, d.to_id), (id_a, id_b));
+        assert_eq!(d.net_change, 4400);
+        assert_eq!(
+            d.grown.iter().map(|g| g.path.as_str()).collect::<Vec<_>>(),
+            vec![root],
+            "只有根目录变大（big.bin 直接挂在根下）"
+        );
+        assert_eq!((d.grown[0].from_size, d.grown[0].to_size), (1000, 5400));
+        assert_eq!(d.added.len(), 1);
+        assert_eq!(d.added[0].path, format!("{}/node_modules", root));
+        assert_eq!((d.added[0].from_size, d.added[0].to_size), (0, 300));
+        assert_eq!(d.added[0].to_files, 1);
+        assert!(d.shrunk.is_empty() && d.removed.is_empty());
+
+        drop(cache);
+        remove_db_files(&db);
+    }
+
+    #[test]
+    fn dir_snapshot_empty_and_single_edges() {
+        let db = temp_db_path("dir-hist-edge");
+        let cache = DiskCache::open(db.clone()).expect("打开测试库");
+        let root = "C:/flashdir-test/dir-history-edge";
+
+        assert!(cache.list(root, None).expect("空库").is_empty());
+        assert!(
+            cache.diff(1, 2, None).is_err(),
+            "不存在的 id 必须报错，而不是返回一份空 diff"
+        );
+
+        let id = cache
+            .capture(root, &[dir_item(&format!("{}/only.bin", root), 7, false)])
+            .expect("捕获");
+        let list = cache.list(root, Some(30)).expect("30 天内");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].total_size, 7);
+        assert_eq!(list[0].dir_count, 0, "只有根目录时 dirCount 为 0");
+        assert_eq!(list[0].file_count, 1);
+
+        let d = cache.diff(id, id, None).expect("自己和自己比");
+        assert_eq!(d.net_change, 0);
+        assert!(
+            d.grown.is_empty() && d.shrunk.is_empty() && d.added.is_empty() && d.removed.is_empty()
+        );
+
+        // 不同 scan_path 的两份快照不能对比：相对路径没有可比性
+        let other = "C:/flashdir-test/dir-history-other";
+        let other_id = cache
+            .capture(other, &[dir_item(&format!("{}/x.bin", other), 1, false)])
+            .expect("另一路径捕获");
+        assert!(cache.diff(id, other_id, None).is_err(), "跨路径对比必须报错");
+
+        drop(cache);
+        remove_db_files(&db);
+    }
+
+    #[test]
+    fn dir_snapshot_prune_applies_retention_to_stored_rows() {
+        let db = temp_db_path("dir-hist-prune");
+        let cache = DiskCache::open(db.clone()).expect("打开测试库");
+        let root = "C:/flashdir-test/dir-history-prune";
+        let items = vec![dir_item(&format!("{}/a.bin", root), 10, false)];
+        let mut ids = Vec::new();
+        for _ in 0..3 {
+            ids.push(cache.capture(root, &items).expect("捕获"));
+        }
+
+        // 改造成"10 天前同一个 UTC 日的两份 + 400 天前一份"：
+        // 只有同一天里最新那份该留下，400 天前那份过期该删
+        let now = chrono::Utc::now().timestamp();
+        let day_start = now.div_euclid(SECS_PER_DAY) * SECS_PER_DAY;
+        let noon_10d = day_start - 10 * SECS_PER_DAY + 12 * 3600;
+        let dawn_10d = day_start - 10 * SECS_PER_DAY + 6 * 3600;
+        {
+            let guard = cache.conn.lock();
+            let conn = guard.as_ref().expect("连接可用");
+            for (id, ts) in [
+                (ids[0], dawn_10d),
+                (ids[1], noon_10d),
+                (ids[2], now - 400 * SECS_PER_DAY),
+            ] {
+                conn.execute(
+                    "UPDATE dir_snapshots SET scan_time = ?1 WHERE id = ?2",
+                    params![ts, id],
+                )
+                .expect("改写 scan_time");
+            }
+        }
+
+        assert_eq!(
+            cache.prune().expect("分层清理"),
+            2,
+            "同一天的两份只留更新的 + 超过 365 天的直接删"
+        );
+        let left = cache.list(root, None).expect("列表");
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, ids[1], "同一天里 scan_time 最新的那份留下");
+
+        drop(cache);
+        remove_db_files(&db);
     }
 }
