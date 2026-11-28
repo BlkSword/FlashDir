@@ -336,7 +336,27 @@ HTTP 地址（可写进支持 url 的 Host）: {}
             #[cfg(feature = "mcp")]
             {
                 std::thread::spawn(|| {
-                    let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                    // 并发模型：旧实现是 new_current_thread —— 整个端点只有 1 个 worker，
+                    // 而 call_tool 里有全表 SQLite 读、整盘哈希（rayon）、快照 BLOB 读写
+                    // 这类同步阻塞；一个重调用就把这个 worker 钉死，其余连接排队、
+                    // SSE 心跳也发不出去（Host 侧表现为"调用卡住/超时"）。
+                    //
+                    // 现在两层防护：
+                    // 1) 多线程 runtime，worker 取 2..=4（GUI 自己还要抢 CPU，
+                    //    且端点并发量就是 1 个 Host + 偶发重连，不需要按核数铺满）；
+                    // 2) call_tool 里已知的长阻塞段再交给 spawn_blocking
+                    //    （见 mcp::run_blocking），于是慢工具只占阻塞池，
+                    //    worker 继续处理新连接与心跳。
+                    //
+                    // 不复用 GUI 的 tauri::async_runtime：端点换绑/异常退出不该影响
+                    // 桌面端自己的异步任务，独立 runtime 的隔离性是既有行为。
+                    let workers = num_cpus::get().clamp(2, 4);
+                    let rt = match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(workers)
+                        .thread_name("flashdir-mcp")
+                        .enable_all()
+                        .build()
+                    {
                         Ok(rt) => rt,
                         Err(e) => {
                             eprintln!("[MCP] 运行时不创建失败: {}", e);
@@ -461,6 +481,8 @@ HTTP 地址（可写进支持 url 的 Host）: {}
             #[cfg(feature = "mcp")]
             commands::set_mcp_settings,
             commands::cancel_scan,
+            commands::watch_start,
+            commands::watch_stop,
             commands::open_path,
             commands::is_directory,
             commands::restart_as_admin,

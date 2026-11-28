@@ -597,6 +597,26 @@ pub fn is_admin() -> bool {
 pub fn cancel_scan() {
     flashdir::cancel::request();
 }
+
+/// 开始实时监听一个目录（dir-changes 事件）。
+///
+/// 路径校验、间隔解析、模式选择（MFT/USN 或 mtime 轮询）都在 watch 模块内完成；
+/// 这里只做 IPC 边界。注意 Tauri 默认把参数名映射为 camelCase：
+/// 前端调用形如 invoke('watch_start', { path, intervalSecs })。
+#[command]
+pub fn watch_start(
+    app: tauri::AppHandle,
+    path: String,
+    interval_secs: Option<u64>,
+) -> Result<(), String> {
+    flashdir::watch::start(app, path, interval_secs)
+}
+
+/// 停止实时监听（没有在跑时也返回 Ok，前端可以无条件调用）
+#[command]
+pub fn watch_stop() -> Result<(), String> {
+    flashdir::watch::stop()
+}
 /// 以管理员权限重启应用。
 /// 提权进程启动成功后立即退出当前实例，避免出现"旧实例 + 新实例 + 两个托盘"。
 #[command]
@@ -820,7 +840,14 @@ pub async fn global_search_ensure_index(app: tauri::AppHandle) -> Result<(), Str
         "索引构建：开始（已释放 {freed} 个目录的内存缓存，可用内存 {}）",
         flashdir::diag::memory_text()
     ));
-    if let Err(e) = flashdir::diag::ensure_memory_available(500, "构建全盘索引") {
+    // 按条目数估算，而不是固定 500MB：固定阈值在低内存机器上会直接把构建挡住
+    // （全局搜索于是恒不可用），而 500MB 又挡不住真实 310 万条约 750MB 的索引。
+    // 库里上一次的条目数是这个估算最好的先验；首次构建没有历史值，估算函数自己
+    // 会退化到 `INDEX_ESTIMATE_FLOOR_ITEMS`。
+    let estimate_items = flashdir::disk_cache::DiskCache::instance()
+        .global_index_count()
+        .unwrap_or(0);
+    if let Err(e) = flashdir::diag::ensure_memory_for_index_build(estimate_items, "构建全盘索引") {
         // 必须显式落到 Failed：set_loading() 已经清空了内存索引，若这里只返回 Err，
         // 状态会永远停在 Loading（界面显示"构建中 / 0 项"且不再自动重试）。
         idx.set_failed(e.clone());
@@ -1016,7 +1043,14 @@ pub async fn global_search_refresh(app: tauri::AppHandle) -> Result<(), String> 
         "索引构建：开始（已释放 {freed} 个目录的内存缓存，可用内存 {}）",
         flashdir::diag::memory_text()
     ));
-    if let Err(e) = flashdir::diag::ensure_memory_available(500, "构建全盘索引") {
+    // 按条目数估算，而不是固定 500MB：固定阈值在低内存机器上会直接把构建挡住
+    // （全局搜索于是恒不可用），而 500MB 又挡不住真实 310 万条约 750MB 的索引。
+    // 库里上一次的条目数是这个估算最好的先验；首次构建没有历史值，估算函数自己
+    // 会退化到 `INDEX_ESTIMATE_FLOOR_ITEMS`。
+    let estimate_items = flashdir::disk_cache::DiskCache::instance()
+        .global_index_count()
+        .unwrap_or(0);
+    if let Err(e) = flashdir::diag::ensure_memory_for_index_build(estimate_items, "构建全盘索引") {
         // 同 ensure_index：内存索引已被 set_loading 清空，必须显式落到 Failed，
         // 否则界面会永远停在"构建中 / 0 项"。
         idx.set_failed(e.clone());

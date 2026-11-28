@@ -20,6 +20,8 @@ pub mod fs;
 pub mod dev_analyzer;
 pub mod diff_engine;
 pub mod global_search;
+/// 目录实时监听（dir-changes 事件）：MFT/USN 增量优先，非管理员退化为 mtime 轮询
+pub mod watch;
 // FlashDir 的核心能力（$MFT 直读、USN Journal、全盘索引）全部建立在 NTFS/Win32 之上：
 // fs 模块把 mft_scanner / usn_journal 整体按 `#[cfg(target_os = "windows")]` 门控，而
 // scan.rs 与 global_search.rs 会无条件引用这些 Windows 专有符号（is_admin、
