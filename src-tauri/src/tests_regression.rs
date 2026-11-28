@@ -764,6 +764,20 @@ impl ModelEntry {
     }
 }
 
+/// 路径通配的参考实现（独立于 global_search::path_glob_matches）：
+/// `*` 匹配任意字符（含分隔符），其余字面片段必须按顺序出现在小写路径里。
+fn model_path_glob(path: &str, pattern_lower: &str) -> bool {
+    let hay = path.to_lowercase();
+    let mut from = 0usize;
+    for part in pattern_lower.split('*').filter(|p| !p.is_empty()) {
+        match hay[from..].find(part) {
+            Some(pos) => from += pos + part.len(),
+            None => return false,
+        }
+    }
+    true
+}
+
 fn cmp_op(a: i64, op: FilterOp, b: i64) -> bool {
     match op {
         FilterOp::Gt => a > b,
@@ -787,6 +801,8 @@ fn model_matches(m: &ModelEntry, filters: &[SearchFilter], now: i64) -> bool {
             SearchFilterKind::PathText(p) | SearchFilterKind::Dir(p) => {
                 m.path.to_lowercase().contains(p.as_str())
             }
+            // 含 `*` 的路径查询：按通配匹配（独立实现，见 model_path_glob）
+            SearchFilterKind::PathGlob(p) => model_path_glob(&m.path, p.as_str()),
             SearchFilterKind::Prefix(p) => name_lower.starts_with(p.as_str()),
             SearchFilterKind::Suffix(s) => name_lower.ends_with(s.as_str()),
             SearchFilterKind::Ext(e) => {
@@ -1287,4 +1303,122 @@ fn search_semantics_equivalence_under_random_mutations() {
         nonempty_hits > 100 && empty_hits > 100,
         "对拍必须同时覆盖命中与不命中: {nonempty_hits}/{empty_hits}"
     );
+}
+
+/// 缺陷：`size:` 的未知单位被当成 1 字节。
+///
+/// `parse_size` 的 multiplier 对未知单位回退成 1，于是 `size:>1PB` 变成 `size:>1`：
+/// 条件恒真，本该"过滤出超大文件"的查询变成了"匹配全部"—— 用户看到的结果集
+/// 与不加条件一模一样，而界面上也没有任何提示。
+///
+/// 修复后未知单位解析失败 → 该 token 按未识别分支当纯文本处理（Windows 文件名不允许
+/// `:` 与 `>`，实际恒 0 命中），即"条件不成立"，绝不退化成"匹配全部"。
+#[test]
+fn unknown_size_unit_does_not_match_everything() {
+    let unknown = parse_search_filter("size:>1PB");
+    assert!(
+        !unknown
+            .iter()
+            .any(|f| matches!(&f.kind, SearchFilterKind::Size { .. })),
+        "未知单位不该被解析成体积条件: {unknown:?}"
+    );
+    for size in [0i64, 1, 1024 * 1024, 1024i64 * 1024 * 1024 * 1024] {
+        assert!(
+            !item_matches_filters_at("a.bin", "C:/d/a.bin", size, false, 0, &unknown, 0),
+            "size:>1PB 不该命中 {size} 字节的条目（旧实现退化成 >1 字节，等于匹配全部）"
+        );
+    }
+
+    // 合法单位仍然生效，且不会因为这次改动被放宽
+    let one_gb = parse_search_filter("size:>1GB");
+    assert!(item_matches_filters_at(
+        "a.bin",
+        "C:/d/a.bin",
+        2 * 1024 * 1024 * 1024,
+        false,
+        0,
+        &one_gb,
+        0
+    ));
+    assert!(!item_matches_filters_at("a.bin", "C:/d/a.bin", 1024, false, 0, &one_gb, 0));
+
+    // 索引级：不再出现"过滤条件形同虚设"的全量命中
+    let idx = empty_instance_for_test();
+    idx.upsert(entry("C:/d/huge.bin", 5 * 1024 * 1024 * 1024));
+    idx.upsert(entry("C:/d/small.txt", 1));
+    assert!(
+        idx.search_with_filter("size:>1PB", 10).is_empty(),
+        "size:>1PB 命中了大批无关条目（条件退化成了匹配全部）"
+    );
+}
+
+/// 缺陷：路径查询里的通配被整体删除。
+///
+/// `path_query_kind` 先把查询规范化再做 `replace('*', "")`，于是 `docs/*.pdf` 变成
+/// `docs/.pdf`：这类"路径明明写对了"的查询恒 0 命中，且没有任何提示。
+/// 现在含 `*` 的路径查询按通配匹配（`*` 匹配任意字符含分隔符，其余片段按顺序出现）。
+#[test]
+fn path_query_wildcard_matches_instead_of_being_stripped() {
+    let f = parse_search_filter("docs/*.pdf");
+    assert_eq!(f.len(), 1, "应当只解析出一个条件: {f:?}");
+    assert!(
+        matches!(&f[0].kind, SearchFilterKind::PathGlob(p) if p == "docs/*.pdf"),
+        "含 * 的路径查询必须解析成 PathGlob: {:?}",
+        f[0].kind
+    );
+
+    let hit = |path: &str| item_matches_filters_at("x", path, 1, false, 0, &f, 0);
+    assert!(hit("C:/docs/a.pdf"), "同级文件应命中");
+    assert!(hit("C:/docs/sub/b.pdf"), "`*` 应能跨分隔符匹配");
+    assert!(!hit("C:/docs/a.txt"), "扩展名不符不该命中");
+    assert!(!hit("C:/other/a.pdf"), "目录片段不符不该命中");
+
+    // 索引级：不再静默返回 0
+    let idx = empty_instance_for_test();
+    idx.upsert(entry("C:/docs/deep/a.pdf", 10));
+    idx.upsert(entry("C:/docs/a.txt", 10));
+    idx.upsert(entry("C:/other/b.pdf", 10));
+    let hits = idx.search_with_filter("docs/*.pdf", 10);
+    assert_eq!(
+        hits.len(),
+        1,
+        "路径通配命中数不对: {:?}",
+        hits.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+    );
+    assert!(hits[0].path.ends_with("docs/deep/a.pdf"));
+    // 大小写不敏感（查询在解析阶段已小写化）
+    assert_eq!(idx.search_with_filter("DOCS/*.PDF", 10).len(), 1);
+
+    // 不含 `*` 的路径查询语义不变（仍是整条路径包含）
+    let plain = parse_search_filter("docs/deep");
+    assert!(matches!(&plain[0].kind, SearchFilterKind::PathText(p) if p == "docs/deep"));
+    assert_eq!(idx.search_with_filter("docs/deep", 10).len(), 1);
+}
+
+/// 缺陷：`NOT type:xyz` 的否定泄漏到下一个词。
+///
+/// 未识别的 type 值走 `continue` 时没有复位 `negate_next`，于是 `NOT type:xyz report`
+/// 里的 NOT 被挂到了 `report` 上：用户本想"排除掉某个不存在的类型、找 report"，
+/// 实际拿到的是"排除 report"—— 结果正好相反。
+#[test]
+fn not_before_unknown_type_does_not_leak_to_next_word() {
+    let f = parse_search_filter("NOT type:xyz report");
+    let text = f.iter().find(|x| {
+        matches!(&x.kind, SearchFilterKind::Text(t) if t == "report")
+    });
+    let text = text.expect("report 应当解析成文本条件");
+    assert!(!text.negate, "NOT 泄漏到了下一个词上: {f:?}");
+    assert!(
+        item_matches_filters_at("report.txt", "C:/d/report.txt", 1, false, 0, &f, 0),
+        "带 NOT type:xyz 前缀时，report 仍应能命中（否定不该外溢）"
+    );
+    assert!(
+        !item_matches_filters_at("other.txt", "C:/d/other.txt", 1, false, 0, &f, 0),
+        "report 仍是正向条件，不相关的名字不该命中"
+    );
+
+    // 对照：归一化路径下的 NOT 语义不受影响
+    let real = parse_search_filter("NOT type:dir report");
+    assert!(real.iter().any(|x| matches!(&x.kind, SearchFilterKind::Type { is_dir: true }) && x.negate));
+    assert!(real.iter().any(|x| matches!(&x.kind, SearchFilterKind::Text(t) if t == "report") && !x.negate));
 }

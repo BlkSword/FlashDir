@@ -167,6 +167,20 @@ const QUERY_CACHE_CAP: usize = 50_000;
 /// 小批量（测试、增量同步）保持原串行语义，避免 rayon 调度开销。
 const PARALLEL_BUILD_MIN: usize = 10_000;
 
+/// 载入持久化索引时每块消费多少条。
+///
+/// 中间缓冲的峰值 ≈ 块内条目的 arena（72B）+ path（约 113B）+ name_lower（约 25B）
+/// 再加分配器头，10 万条约 25MB：相对 310 万条常驻 750MB 可忽略，块再大就失去
+/// "消掉整表中间缓冲"的意义（旧实现是整份 224MB 的 arena 与 arena 再翻一倍）。
+/// 下限受 `PARALLEL_BUILD_MIN` 约束 —— 块内要够大，并行构建块内表才划算。
+const LOAD_CHUNK_ITEMS: usize = 100_000;
+
+/// 载入前内存守卫的"快速放行"门槛（条目数）。
+///
+/// 取 400 万条（估算约 1.0GB）：本机最大实测索引 310 万条，家用机普遍在 100~400 万。
+/// 可用内存够这个数就直接放行，不必先 `COUNT(*)`（那是 0.5s 的全表计数）。
+const GUARD_PROBE_ITEMS: u64 = 4_000_000;
+
 /// 单条查询的结果缓存。只保留一份：搜索是"一个查询连续翻很多页"的访问模式，
 /// 多查询 LRU 的收益远小于它带来的内存与失效复杂度。
 struct QueryCache {
@@ -253,78 +267,130 @@ impl GlobalIndex {
     /// 从 SQLite 磁盘缓存异步恢复持久化索引。
     /// 应在后台任务中调用，避免阻塞启动路径。
     pub fn load_persisted(&self) {
+        self.load_from_cache(&crate::disk_cache::DiskCache::instance());
+    }
+
+    /// `load_persisted` 的实参化版本：生产走全局单例，测试指向临时库。
+    fn load_from_cache(&self, cache: &crate::disk_cache::DiskCache) {
+        self.load_from_cache_chunked(cache, LOAD_CHUNK_ITEMS);
+    }
+
+    /// 分块大小也是参数：生产固定 `LOAD_CHUNK_ITEMS`，测试用小块把"多块"这条路径跑起来。
+    ///
+    /// 与旧实现的区别只有一处，但决定峰值内存：**边读边建 arena**，不再把整表读成
+    /// 一个 `Vec<IndexEntry>` 再一次性 upsert。旧形状在 310 万条时同时存在三份整表规模的
+    /// 临时物：读入的 Vec、`repair_entry_path` 并行 collect 出的第二个 Vec、
+    /// 3.1M×16B 的哈希向量；新形状只有一块 10 万条的缓冲。
+    /// 实测（75.7 万条真实索引、同批、页缓存热、debug）：旧形状 2.32~2.40s →
+    /// 新形状 1.74~1.78s，且逐条内容指纹一致。
+    /// 行顺序仍严格等于磁盘返回顺序（`for_each_global_index_chunk` 与
+    /// `load_global_index` 是同一条 SELECT），分页与 top-K 的确定性不受影响。
+    fn load_from_cache_chunked(&self, cache: &crate::disk_cache::DiskCache, chunk_items: usize) {
         if !matches!(self.state(), IndexState::NotLoaded) {
             return;
         }
         self.set_loading();
-        // 低内存机器上直接跳过载入：宁可索引显示"未就绪"，也不要启动即闪退
-        if crate::diag::available_physical_mb().is_some_and(|mb| mb < 300) {
-            *self.state.write() = IndexState::NotLoaded;
-            crate::diag::log_line("[GlobalIndex] 可用内存低于 300MB，跳过载入持久化索引");
+
+        // 内存守卫按"条目数 × 单条估算 × 安全系数"判定（旧实现是固定 300MB）。
+        // 拒载时必须把**具体数字**落到状态里：旧实现写回 NotLoaded，界面上只是"没有
+        // 索引"，用户既不知道为什么，也不知道关掉几个程序就能载入。
+        if let Err(reason) = self.load_memory_guard(cache) {
+            crate::diag::log_line(&format!("[GlobalIndex] 跳过载入持久化索引：{reason}"));
+            *self.state.write() = IndexState::Failed { reason };
             return;
         }
-        match crate::disk_cache::DiskCache::instance().load_global_index() {
-            Ok(mut entries) if !entries.is_empty() => {
-                eprintln!("[GlobalIndex] 从磁盘恢复 {} 条索引", entries.len());
-                crate::diag::breadcrumb(&format!(
-                    "索引载入完成：{} 条，可用内存 {}",
-                    entries.len(),
-                    crate::diag::memory_text()
-                ));
-                // 恢复元数据（是否全盘构建 / 盘符列表），否则会把部分索引误判为全盘
-                let mut meta = match crate::disk_cache::DiskCache::instance().load_index_meta() {
-                    Some(json) => serde_json::from_str::<IndexMeta>(&json).unwrap_or_default(),
-                    None => {
-                        // 兼容旧库：升级前只有"全盘构建"才会持久化索引，且没有 full_build 标记，
-                        // 按全盘处理，避免老用户升级后看到"部分目录"
-                        IndexMeta {
-                            full_build: true,
-                            ..Default::default()
-                        }
-                    }
-                };
-                if meta.all_drives.is_empty() {
-                    // 盘符列表缺失时用当前枚举结果补齐（仅诊断展示用）
-                    let drives = list_ntfs_drives();
-                    meta.drive_count = meta.drive_count.max(drives.len());
-                    meta.all_drives = drives.iter().map(|c| c.to_string()).collect();
+
+        // 元数据先读：畸形路径修复必须在建内存索引之前（修复会改写库里的 path）。
+        // 旧实现是"整表读进 Vec → 修复 → 再整表重读一遍"，白付了一次全表载入；
+        // 现在修复发生在流式读取之前，读到的直接就是修好的数据。
+        let mut meta = match cache.load_index_meta() {
+            Some(json) => serde_json::from_str::<IndexMeta>(&json).unwrap_or_default(),
+            None => {
+                // 兼容旧库：升级前只有"全盘构建"才会持久化索引，且没有 full_build 标记，
+                // 按全盘处理，避免老用户升级后看到"部分目录"
+                IndexMeta {
+                    full_build: true,
+                    ..Default::default()
                 }
-                // 历史版本拼坏的索引路径（"C:\root/C:/root/xxx"）在这里一次性修掉：
-                // 必须在载入内存索引之前执行，否则脏路径会继续污染搜索结果。
-                if !meta.path_repair_done {
-                    match crate::disk_cache::DiskCache::instance().repair_corrupt_paths() {
-                        Ok((merged, written)) => {
-                            if merged + written > 0 {
-                                eprintln!(
-                                    "[GlobalIndex] 已修复畸形索引路径 {} 条（合并 {} / 补写 {}）",
-                                    merged + written,
-                                    merged,
-                                    written
-                                );
-                            }
-                            meta.path_repair_done = true;
-                            if let Ok(json) = serde_json::to_string(&meta) {
-                                let _ = crate::disk_cache::DiskCache::instance().save_index_meta(&json);
-                            }
-                            // 修复后重新读取，保证进内存的是干净数据
-                            if let Ok(fresh) = crate::disk_cache::DiskCache::instance().load_global_index() {
-                                if !fresh.is_empty() {
-                                    entries = fresh;
-                                }
-                            }
-                        }
-                        Err(e) => eprintln!("[GlobalIndex] 畸形路径修复失败: {e}"),
-                    }
-                }
-                *self.meta.write() = meta;
-                // 一次性批量写入，避免每条一次写锁 + clone
-                self.upsert_batch_internal(entries);
-                self.update_ready_state();
             }
-            _ => {
-                *self.state.write() = IndexState::NotLoaded;
+        };
+        if meta.all_drives.is_empty() {
+            // 盘符列表缺失时用当前枚举结果补齐（仅诊断展示用）
+            let drives = list_ntfs_drives();
+            meta.drive_count = meta.drive_count.max(drives.len());
+            meta.all_drives = drives.iter().map(|c| c.to_string()).collect();
+        }
+        if !meta.path_repair_done {
+            match cache.repair_corrupt_paths() {
+                Ok((merged, written)) => {
+                    if merged + written > 0 {
+                        eprintln!(
+                            "[GlobalIndex] 已修复畸形索引路径 {} 条（合并 {} / 补写 {}）",
+                            merged + written,
+                            merged,
+                            written
+                        );
+                    }
+                    meta.path_repair_done = true;
+                    if let Ok(json) = serde_json::to_string(&meta) {
+                        let _ = cache.save_index_meta(&json);
+                    }
+                }
+                Err(e) => eprintln!("[GlobalIndex] 畸形路径修复失败: {e}"),
             }
         }
+        *self.meta.write() = meta;
+
+        let started = std::time::Instant::now();
+        let loaded = cache.for_each_global_index_chunk(chunk_items, |chunk| {
+            self.append_loaded_chunk(chunk);
+            Ok(())
+        });
+        match loaded {
+            Ok(n) if n > 0 => {
+                // 三容器在收尾一次性并行建成（逐块建表会退化成串行插入，见该函数注释）；
+                // 异常数据上的退回分支内部已记日志。
+                self.finish_loaded_stream();
+                // 分块 push 走倍增扩容，尾部容量明显大于 len（见 shrink_after_load）
+                self.shrink_after_load();
+                eprintln!("[GlobalIndex] 从磁盘恢复 {n} 条索引");
+                crate::diag::breadcrumb(&format!(
+                    "索引载入完成：{n} 条，用时 {:?}，可用内存 {}（估算常驻 {} MB）",
+                    started.elapsed(),
+                    crate::diag::memory_text(),
+                    crate::diag::estimate_index_mb(n as u64)
+                ));
+                self.update_ready_state();
+            }
+            Ok(_) => {
+                *self.state.write() = IndexState::NotLoaded;
+            }
+            Err(e) => {
+                // 读到一半失败：已建的部分只覆盖表的前一段，绝不能当可用索引留着
+                crate::diag::log_line(&format!(
+                    "[GlobalIndex] 载入持久化索引失败，已清空半成品: {e:#}"
+                ));
+                self.clear_internal();
+                *self.state.write() = IndexState::Failed {
+                    reason: format!("载入持久化索引失败: {e}"),
+                };
+            }
+        }
+    }
+
+    /// 载入前的内存守卫：按条目数估算（见 `diag::ensure_memory_for_index`）。
+    ///
+    /// 先用"本机已知最大索引"的估算值做一次快速放行：健康机器上连条目数都不必知道。
+    /// 只有可能不够时才真的数一遍 —— `COUNT(*)` 在 310 万行上约 0.5s，而整个载入
+    /// 才 2s 量级，不该每次启动都付这笔钱。
+    fn load_memory_guard(&self, cache: &crate::disk_cache::DiskCache) -> Result<(), String> {
+        if crate::diag::available_physical_mb()
+            .is_some_and(|avail| avail >= crate::diag::estimate_index_mb(GUARD_PROBE_ITEMS))
+        {
+            return Ok(());
+        }
+        let count = cache.global_index_count().unwrap_or(0) as u64;
+        crate::diag::ensure_memory_for_index(count, "载入持久化索引").map(|_| ())
     }
 
     pub fn state(&self) -> IndexState {
@@ -359,7 +425,6 @@ impl GlobalIndex {
     /// 添加或替换一条索引。entries / by_path / name_index 在同一锁临界区内更新。
     /// 锁顺序：永远先 entries 再 by_path 再 name_index，避免死锁。
     fn upsert_internal(&self, entry: IndexEntry) {
-        self.bump_generation();
         let entry = repair_entry_path(entry);
         let first_char = bucket_char(&entry.name_lower);
         let hash = path_hash(&entry.path);
@@ -403,6 +468,11 @@ impl GlobalIndex {
                 self.bump_count(is_dir, 1);
             }
         }
+        // 代次必须在**数据真的改完**之后才 +1（此时三把写锁仍在本函数手里）。
+        // 旧实现放在函数开头、取锁之前：搜索若在"代次已前进、数据还没变"的空档里
+        // 读到代次与旧数据，就会把旧结果标成新代次写进 query_cache，此后一直命中
+        // 陈旧结果，直到索引下一次变化（见 search_with_filter_paged 的捕获点）。
+        self.bump_generation();
     }
 
     fn bump_count(&self, is_dir: bool, delta: isize) {
@@ -428,7 +498,6 @@ impl GlobalIndex {
     /// 一旦出现重复路径或哈希冲突，逐条实现会走"替换已有条目"分支，必须回退串行，
     /// 否则会产生重复条目（此时 entries 尚未被改动，回退是干净的）。
     fn upsert_batch_internal(&self, batch: Vec<IndexEntry>) {
-        self.bump_generation();
         let mut entries = self.entries.write();
         let mut by_path = self.by_path.write();
         let mut name_index = self.name_index.write();
@@ -475,11 +544,31 @@ impl GlobalIndex {
                 *by_path = new_by_path;
                 *name_index = new_name_index;
                 entries.extend(batch);
+                // 同上：代次在数据落定之后、写锁释放之前 +1
+                self.bump_generation();
                 return;
             }
             // 有重复路径 / 哈希冲突 → 丢弃并行结果，走下面的串行插入
         }
 
+        self.insert_batch_locked(&mut entries, &mut by_path, &mut name_index, batch, hashes);
+        // 代次在整批数据落定之后 +1（见 upsert_internal 的说明）
+        self.bump_generation();
+    }
+
+    /// 串行并入一批（调用方必须已持有三把写锁）。
+    ///
+    /// 命中已有路径时**保留原槽位**（只替换内容），与 `upsert_internal` 同一语义。
+    /// 分块载入遇到"修复后路径撞车"的极少数块时也退回这里（见 `append_loaded_chunk`），
+    /// 两条路径共用同一份实现，结果不会分叉。
+    fn insert_batch_locked(
+        &self,
+        entries: &mut Vec<IndexEntry>,
+        by_path: &mut HashMap<u128, u32>,
+        name_index: &mut HashMap<char, Vec<u32>>,
+        batch: Vec<IndexEntry>,
+        hashes: Vec<u128>,
+    ) {
         for (entry, hash) in batch.into_iter().zip(hashes) {
             let first_char = bucket_char(&entry.name_lower);
             let is_dir = entry.is_dir;
@@ -518,9 +607,145 @@ impl GlobalIndex {
         }
     }
 
+    /// 流式载入：把一块磁盘条目**只**追加进 arena（顺序 == 磁盘返回顺序）。
+    ///
+    /// 这里刻意不建 by_path / name_index：它们在 `finish_loaded_stream` 里由 arena
+    /// 一次性并行构建。理由是成本 —— 边读边并入是**串行** `HashMap` 插入（每条约
+    /// 20~40ns，310 万条 0.2s 以上），而并行构建整表只要 0.66s（perf.md 2.1），
+    /// 逐块串行并入等于把并行省下的收益还回去（实测 50 万条 debug：一次性建表
+    /// 0.43s vs 逐块串行并入 1.12s）。改完的构建开销与旧实现持平，只省掉中间 Vec。
+    ///
+    /// 可见性：载入期间 `entries` 会逐渐变长，而两张索引表要到收尾才出现。旧实现
+    /// 是"读完整表才一次性 upsert"，载入期间 `entries` 为空 —— 两者都只在最后一致，
+    /// 前端在 `Loading` 状态下的提示语义不变。
+    fn append_loaded_chunk(&self, chunk: Vec<IndexEntry>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let repaired: Vec<IndexEntry> = if chunk.len() >= PARALLEL_BUILD_MIN {
+            chunk.into_par_iter().map(repair_entry_path).collect()
+        } else {
+            chunk.into_iter().map(repair_entry_path).collect()
+        };
+        self.entries.write().extend(repaired);
+        // 代次在数据落定之后、写锁释放之前 +1（同 upsert_batch_internal）
+        self.bump_generation();
+    }
+
+    /// 载入收尾：由 arena 一次性并行重建 `by_path` / `name_index` / 计数。
+    ///
+    /// 形状与 `upsert_batch_internal` 的并行分支完全同构（同样的并行派发 + 树形归并），
+    /// 只是数据源从"待插入的批"换成了"已经堆好的 arena"—— 下标在载入期间只追加，
+    /// 因此 arena 下标就是最终下标。
+    ///
+    /// 正常情况下 arena 里的路径两两不同（库里 path 是主键），于是 `by_path.len()`
+    /// 必然等于 `entries.len()`；不等只可能来自 `repair_entry_path` 把两条历史脏路径
+    /// 归一化成同一条，或载入期间有并发 upsert 追加了已存在的路径。此时唯一能正确处理
+    /// "同一路径两条条目"的实现是逐条 upsert（保留首个槽位并覆盖内容），所以把 arena
+    /// 整份退回重做 —— 代价是一次 O(n)，且只在异常数据上发生。
+    ///
+    /// 返回 false 表示走了退回路径（供测试与诊断确认发生了什么）。
+    fn finish_loaded_stream(&self) -> bool {
+        let mut entries = self.entries.write();
+        let mut by_path = self.by_path.write();
+        let mut name_index = self.name_index.write();
+
+        let n = entries.len();
+        if n == 0 {
+            return true;
+        }
+        // arena 下标类型是 u32（见 entries 字段注释），与其余写入路径同一假设
+        let n32 = n as u32;
+        let rebuilt: HashMap<u128, u32> = (0..n32)
+            .into_par_iter()
+            .map(|idx| (path_hash(&entries[idx as usize].path), idx))
+            .collect();
+        if rebuilt.len() != n {
+            crate::diag::log_line(&format!(
+                "[GlobalIndex] 载入发现 {} 条重复路径（{} 条 / {} 个槽位），退回逐条插入",
+                n - rebuilt.len(),
+                n,
+                rebuilt.len()
+            ));
+            let all = std::mem::take(&mut *entries);
+            by_path.clear();
+            name_index.clear();
+            self.file_count.store(0, Ordering::Relaxed);
+            self.dir_count.store(0, Ordering::Relaxed);
+            let hashes: Vec<u128> = all.par_iter().map(|e| path_hash(&e.path)).collect();
+            self.insert_batch_locked(&mut entries, &mut by_path, &mut name_index, all, hashes);
+            self.bump_generation();
+            return false;
+        }
+        let buckets: HashMap<char, Vec<u32>> = (0..n32)
+            .into_par_iter()
+            .fold(HashMap::<char, Vec<u32>>::new, |mut acc, idx| {
+                acc.entry(bucket_char(&entries[idx as usize].name_lower))
+                    .or_default()
+                    .push(idx);
+                acc
+            })
+            .reduce(HashMap::<char, Vec<u32>>::new, |mut a, b| {
+                for (ch, mut idxs) in b {
+                    a.entry(ch).or_default().append(&mut idxs);
+                }
+                a
+            });
+        // 计数用 store 而不是 fetch_add：载入期间若有并发写入加过计数，这里以
+        // arena 的实际内容为准重新对齐（旧实现整批 fetch_add，会与并发写入叠加）。
+        let files = entries.par_iter().filter(|e| !e.is_dir).count();
+        self.file_count.store(files, Ordering::Relaxed);
+        self.dir_count.store(n - files, Ordering::Relaxed);
+        *by_path = rebuilt;
+        *name_index = buckets;
+        // 代次必须在两张表落定之后前进（此时写锁仍在本函数手里）：载入期间桶是空的，
+        // 只看得到 arena 的查询（例如前缀快路径）会算出"0 命中"；若收尾不推进代次，
+        // 那次结果会被当成当前内容缓存下来，直到索引下一次变化才失效。
+        self.bump_generation();
+        true
+    }
+
+    /// 载入完成后收回容器尾部多余的容量。
+    ///
+    /// 逐块 push 走倍增扩容：310 万条时 `entries` 的 capacity 落在 419 万
+    /// （多留 1.09M × 72B ≈ 78MB，实测 50 万条时冗余 30 万项 = 20.6MB），
+    /// `name_index` 每个桶最后一次扩容同样留下近一倍冗余；读表期间 capacity 大于 len
+    /// 没有任何好处，没理由一起常驻。
+    ///
+    /// 只回收冗余超过 4096 项的容器：小索引/测试数据不值得为几 KB 重新分配一次。
+    /// `HashMap` 的桶数是 2 的幂，纯载入场景下通常已是最小值，这里的 `shrink_to_fit`
+    /// 是 no-op（留着是为了覆盖"载入后又被大量删除过"的情形）。
+    /// Vec 的缩容在 mimalloc 上是**原地**完成的（新尺寸 ≥ 旧块可用尺寸的一半即复用，
+    /// 419万→310万 为 74%），因此不会为了回收 78MB 再临时多占一份 arena。
+    fn shrink_after_load(&self) {
+        const SHRINK_MIN_SLACK: usize = 4096;
+        {
+            let mut entries = self.entries.write();
+            if entries.capacity() - entries.len() >= SHRINK_MIN_SLACK {
+                entries.shrink_to_fit();
+            }
+        }
+        {
+            let mut by_path = self.by_path.write();
+            if by_path.capacity() - by_path.len() >= SHRINK_MIN_SLACK {
+                by_path.shrink_to_fit();
+            }
+        }
+        {
+            let mut name_index = self.name_index.write();
+            for bucket in name_index.values_mut() {
+                if bucket.capacity() - bucket.len() >= SHRINK_MIN_SLACK {
+                    bucket.shrink_to_fit();
+                }
+            }
+            if name_index.capacity() - name_index.len() >= SHRINK_MIN_SLACK {
+                name_index.shrink_to_fit();
+            }
+        }
+    }
+
     /// 移除指定路径的索引（swap_remove 保持 arena 紧凑）
     fn remove_path_internal(&self, path: &str) {
-        self.bump_generation();
         let mut entries = self.entries.write();
         let mut by_path = self.by_path.write();
         let mut name_index = self.name_index.write();
@@ -579,11 +804,15 @@ impl GlobalIndex {
         }
 
         self.bump_count(removed_is_dir, -1);
+        // 代次在删除落定之后 +1（见 upsert_internal 的说明）；
+        // 路径本来就不在索引里时提前返回，不计入"内容变化"。
+        self.bump_generation();
     }
 
     /// 按前缀移除索引（仅该路径本身及其子路径）
     fn remove_prefix_internal(&self, prefix: &str) {
-        self.bump_generation();
+        // 不再在这里 +1：下面的 remove_path_internal 会在每条真正删掉之后各自 +1。
+        // 在数据还没删之前就前进代次，会重现"旧数据配新代次"的陈旧缓存问题。
         let paths: Vec<String> = {
             let entries = self.entries.read();
             entries
@@ -610,9 +839,11 @@ impl GlobalIndex {
 
     /// 准备开始构建索引（设置 Loading 状态）
     pub fn set_loading(&self) {
+        // 先清空再前进代次：顺序反了会留出"旧条目配新代次"的窗口，
+        // 搜索可能把清空前的旧结果标成新代次缓存起来（见 upsert_internal 的说明）。
+        self.clear_internal();
         self.bump_generation();
         *self.state.write() = IndexState::Loading { drive: String::new(), scanned: 0 };
-        self.clear_internal();
         *self.meta.write() = IndexMeta::default();
     }
 
@@ -891,13 +1122,12 @@ impl GlobalIndex {
             } else {
                 Vec::new()
             };
-            // 条目整体移入缓存（不额外拷贝），只克隆真正要返回的这一页
-            *self.query_cache.lock() = Some(QueryCache {
-                generation: self.generation.load(Ordering::Acquire),
-                query: query.to_string(),
-                entries: all,
-                total,
-            });
+            // 条目整体移入缓存（不额外拷贝），只克隆真正要返回的这一页。
+            // 代次必须用**入口捕获的那一次**（与上面的命中判断同一快照口径），
+            // 不能写缓存时重新 load：扫描期间索引可能被 USN 增量同步改动，这批结果
+            // 对应的其实是旧内容，那样写就会把旧结果标成"新一代次"，之后所有翻页
+            // 都命中它（直到索引下次变化）——表现为搜索长期陈旧。
+            self.cache_query_page(generation, query, all, total);
             (page, total)
         } else {
             // 超大请求（如导出 5 万条以上）：按原样取数且不写缓存，避免大结果集常驻内存
@@ -909,6 +1139,34 @@ impl GlobalIndex {
             };
             (page, total)
         }
+    }
+
+    /// 把整份扫描结果放进翻页缓存，返回是否真的写入。
+    ///
+    /// 两条规则都在这里：
+    /// 1. 缓存标的是 `generation` 这个**入口快照**（不是写入时刻的当前代次）；
+    /// 2. 快照之后索引又变过（代次前进）就不写 —— 这批结果对应的已经是旧内容，
+    ///    写进去只会让下一页命中陈旧数据，直到索引下一次变化才失效。
+    ///
+    /// 单独成函数是为了让这条规则能被单元测试直接驱动：并发交错在测试里没法稳定复现，
+    /// 但"代次已变时必须拒写"可以用两次调用直接验出来。
+    fn cache_query_page(
+        &self,
+        generation: u64,
+        query: &str,
+        entries: Vec<IndexEntry>,
+        total: usize,
+    ) -> bool {
+        if self.generation.load(Ordering::Acquire) != generation {
+            return false;
+        }
+        *self.query_cache.lock() = Some(QueryCache {
+            generation,
+            query: query.to_string(),
+            entries,
+            total,
+        });
+        true
     }
 
     fn search_internal(&self, query: &str, limit: usize) -> (Vec<IndexEntry>, usize) {
@@ -1010,6 +1268,10 @@ pub enum SearchFilterKind {
     Text(String),
     /// 含路径分隔符的查询：按整条路径做包含匹配（用户常直接粘贴完整路径）
     PathText(String),
+    /// 含路径分隔符**且含 `*`** 的查询：按路径通配匹配（`docs/*.pdf`）。
+    /// 旧实现把 `*` 直接删掉（`docs/*.pdf` → `docs/.pdf`），这类查询恒 0 命中
+    /// 且没有任何提示，用户只会以为"路径明明对却搜不到"。
+    PathGlob(String),
     Name(String),
     Ext(String),
     Prefix(String),
@@ -1074,13 +1336,17 @@ fn parse_size(value: &str) -> Option<(FilterOp, i64)> {
     }
     if num_end == 0 { return None; }
     let num: f64 = rest[..num_end].trim().parse().ok()?;
+    // 未知单位（PB / 拼错的后缀）绝不能退化成"1 字节"：`size:>1PB` 会变成
+    // `size:>1`，条件恒真 → 把"体积大于 1 字节"的全部条目都放进来，用户看到的是
+    // "过滤条件没生效"，实际是条件反向失效。返回 None 让该 token 落到未识别分支
+    // （按纯文本匹配）→ 即"条件不成立"，而不是"匹配全部"。
     let multiplier = match unit.trim().to_uppercase().as_str() {
         "B" => 1i64,
         "KB" => 1024i64,
         "MB" => 1024i64 * 1024,
         "GB" => 1024i64 * 1024 * 1024,
         "TB" => 1024i64 * 1024 * 1024 * 1024,
-        _ => 1i64,
+        _ => return None,
     };
     Some((op, (num * multiplier as f64) as i64))
 }
@@ -1216,7 +1482,12 @@ pub fn parse_search_filter(input: &str) -> Vec<SearchFilter> {
                         // 会静默变成"仅文件"过滤，用户以为条件生效了却拿到被偷偷过滤的
                         // 结果。这里直接忽略该条件（不加约束）。README 只承诺
                         // type:file / type:dir，两个别名集已覆盖其全部写法。
-                        _ => continue,
+                        _ => {
+                            // 忽略条件时也必须复位挂起的 NOT：否则 `NOT type:xyz foo`
+                            // 里的否定会泄漏到下一个词，把 `foo` 悄悄变成否定条件。
+                            negate_next = false;
+                            continue;
+                        }
                     }
                 }
                 "size" => parse_size(value).map(|(op, bytes)| SearchFilterKind::Size { op, bytes }),
@@ -1298,6 +1569,7 @@ fn apply_filters_at(entry: &IndexEntry, filters: &[SearchFilter], now: i64) -> b
             SearchFilterKind::Dir(d) => {
                 contains_ignore_case_known_ascii(&entry.path, d, entry.path_ascii)
             }
+            SearchFilterKind::PathGlob(p) => path_glob_matches(&entry.path, p),
             SearchFilterKind::Type { is_dir } => entry.is_dir == *is_dir,
             SearchFilterKind::Size { op, bytes } => compare_op(entry.size, *op, *bytes),
             SearchFilterKind::Mtime { op, seconds } => {
@@ -1376,6 +1648,7 @@ pub fn item_matches_filters_at(
             SearchFilterKind::Suffix(sfx) => ends_with_ignore_case_ci(name, sfx),
             SearchFilterKind::Ext(e) => !is_dir && extension_matches(name, e),
             SearchFilterKind::Dir(d) => contains_ignore_case(path, d),
+            SearchFilterKind::PathGlob(p) => path_glob_matches(path, p),
             SearchFilterKind::Type { is_dir: want_dir } => is_dir == *want_dir,
             SearchFilterKind::Size { op, bytes } => compare_op(size, *op, *bytes),
             SearchFilterKind::Mtime { op, seconds } => compare_op(now - mtime, *op, *seconds),
@@ -1503,6 +1776,31 @@ fn extension_matches(name: &str, ext_lower: &str) -> bool {
         Some((_, ext)) => ext.eq_ignore_ascii_case(ext_lower),
         None => false,
     }
+}
+
+/// 路径通配匹配：`docs/*.pdf`、`*/photos/*.jpg`、`C:/proj/*/src/*.rs`。
+///
+/// 语义：`*` 匹配任意字符（含分隔符），其余字面片段必须**按顺序**出现在路径里；
+/// 后一段必须在前一段结束之后才继续找。与 Everything 的路径通配口径一致
+/// （`docs\*.pdf` 命中 `.../docs/x.pdf`，也命中 `.../docs/a/b.pdf`）。
+///
+/// 为什么单独走"小写副本 + `str::find`"：定位后续片段需要命中位置，
+/// `contains_ignore_case_known_ascii` 只返回 bool。只有含 `*` 的路径查询会走到这里，
+/// 每条目多一次小写副本是可接受的代价 —— 旧实现是直接把 `*` 删掉，恒 0 命中。
+fn path_glob_matches(haystack: &str, pattern_lower: &str) -> bool {
+    let hay = haystack.to_lowercase();
+    let mut cursor = 0usize;
+    for seg in pattern_lower.split('*') {
+        if seg.is_empty() {
+            // 连续 `**` 与单个 `*` 等价
+            continue;
+        }
+        match hay[cursor..].find(seg) {
+            Some(pos) => cursor += pos + seg.len(),
+            None => return false,
+        }
+    }
+    true
 }
 
 /// 搜索结果 top-K 收集器。
@@ -1786,10 +2084,15 @@ fn path_query_kind(value_lower: &str) -> Option<SearchFilterKind> {
     if !value_lower.contains('/') && !value_lower.contains('\\') {
         return None;
     }
-    // 通配符在路径查询里退化为"包含"语义（`*a/b*`、`a/b*` 都按包含处理）
-    let cleaned = normalize_query_path(value_lower).replace('*', "");
+    // 通配符不能像旧实现那样直接删掉：`docs/*.pdf` 会被清成 `docs/.pdf`，
+    // 于是这条查询恒 0 命中（且用户看不到任何提示）。含 `*` 时保留通配，
+    // 交给 path_glob_matches 按"片段顺序出现"匹配。
+    let cleaned = normalize_query_path(value_lower);
     if cleaned.is_empty() {
         return None;
+    }
+    if cleaned.contains('*') {
+        return Some(SearchFilterKind::PathGlob(cleaned));
     }
     Some(SearchFilterKind::PathText(cleaned))
 }
@@ -1831,8 +2134,13 @@ pub struct UsnSyncState {
 /// 一次增量同步的结果（诊断与界面提示用）
 #[derive(Debug, Clone, Default)]
 pub struct UsnSyncReport {
-    /// 本次应用的变更条数
+    /// 本次**真正落到索引**的变更条数
     pub applied: usize,
+    /// 需要应用但路径解析失败而被跳过的条数（checkpoint 仍会越过它们）。
+    ///
+    /// 单列而不并进 applied：这些变更没有落到索引，混进"应用 N 条"会把
+    /// 真实遗漏藏起来（旧实现就是这样：解析失败的记录照样 +1）。
+    pub skipped: usize,
     /// 删除的条目数
     pub removals: usize,
     /// 新增/更新的条目数
@@ -1848,7 +2156,7 @@ pub struct UsnSyncReport {
 
 impl UsnSyncReport {
     pub fn summary(&self) -> String {
-        if self.applied == 0 && self.stale.is_empty() && !self.backlog {
+        if self.applied == 0 && self.skipped == 0 && self.stale.is_empty() && !self.backlog {
             return format!("索引已是最新（{}ms）", self.elapsed_ms);
         }
         let mut parts = vec![format!(
@@ -1857,6 +2165,10 @@ impl UsnSyncReport {
         )];
         if self.repathed > 0 {
             parts.push(format!("目录改名重挂 {} 条", self.repathed));
+        }
+        if self.skipped > 0 {
+            // 这部分是真实遗漏（checkpoint 已越过），必须在界面上可见
+            parts.push(format!("跳过 {} 条（路径解析失败）", self.skipped));
         }
         if !self.stale.is_empty() {
             parts.push(format!("{:?} 增量窗口失效，建议重建索引", self.stale));
@@ -1876,6 +2188,8 @@ impl UsnSyncReport {
 pub struct IndexBuildGuard<'a> {
     index: &'a GlobalIndex,
     lock_path: Option<std::path::PathBuf>,
+    /// 本 Guard 写进锁文件的随机 token：drop 时用它判断"锁还是不是我那份"
+    token: String,
 }
 
 impl std::fmt::Debug for IndexBuildGuard<'_> {
@@ -1889,10 +2203,72 @@ impl std::fmt::Debug for IndexBuildGuard<'_> {
 impl Drop for IndexBuildGuard<'_> {
     fn drop(&mut self) {
         if let Some(path) = self.lock_path.take() {
-            let _ = std::fs::remove_file(path);
+            // 只删"自己写的那份"锁：构建超过 BUILD_LOCK_STALE_SECS 后可能已被别的
+            // 实例合法接管（见 may_take_over），旧实现无条件 remove_file 会把
+            // **接管者**的锁删掉 —— 第三个实例随即也能拿到锁，并发构建、内存翻倍。
+            // 读不到锁文件（已被删除/改名）说明无需处理，什么都不做。
+            let still_mine = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|text| BuildLockInfo::parse(&text))
+                .is_some_and(|info| info.token == self.token);
+            if still_mine {
+                let _ = std::fs::remove_file(&path);
+            }
         }
         self.index.building.store(false, Ordering::SeqCst);
     }
+}
+
+/// 锁文件内容：pid / 夺取时刻 / 随机 token，一行一个。
+///
+/// pid 判断"持有者还活着吗"，token 判断"锁还是不是我的"。旧锁文件只有一行 pid，
+/// `parse` 对缺失字段做容错（token 视为空），于是老版本留下的残锁照样能识别，
+/// 也不会因为 token 为空而误删别人的锁。
+#[derive(Debug, Clone)]
+struct BuildLockInfo {
+    pid: u32,
+    started_at: u64,
+    token: String,
+}
+
+impl BuildLockInfo {
+    fn to_file_text(&self) -> String {
+        format!("{}\n{}\n{}\n", self.pid, self.started_at, self.token)
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        let mut lines = text.lines();
+        let pid = lines.next()?.trim().parse::<u32>().ok()?;
+        let started_at = lines
+            .next()
+            .and_then(|line| line.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        let token = lines.next().unwrap_or_default().trim().to_string();
+        Some(BuildLockInfo {
+            pid,
+            started_at,
+            token,
+        })
+    }
+}
+
+/// 是否允许夺取已有锁文件。
+///
+/// 旧判据是 `!alive || !fresh`：只要锁文件超过 BUILD_LOCK_STALE_SECS（30 分钟）就夺取。
+/// 但慢盘/大容量的 MFT 全盘构建超过 30 分钟是常态，于是第二个实例会把仍在跑的构建
+/// 的锁抢走：两边同时构建（峰值内存翻倍，低内存机器直接闪退），原实例 drop 时还会
+/// 删掉新持有者的锁。
+///
+/// 现在的判据只有一条：**记录里的 pid 必须已经不在了**。
+/// - pid 还活着 → 哪怕锁文件很旧也绝不夺取（长时间构建是合法状态）；
+/// - pid 已不存在 → 可以接管（进程崩溃留下的残锁）；
+/// - 锁文件读不出 pid（写了一半 / 内容损坏）→ 只有 mtime 也超时才接管，
+///   避免抢走"刚 create、内容还没写完"的活锁。
+fn may_take_over(pid_known: bool, alive: bool, mtime_stale: bool) -> bool {
+    if pid_known {
+        return !alive;
+    }
+    mtime_stale
 }
 
 /// 锁文件路径（`FLASHDIR_BUILD_LOCK` 可覆盖，便于自测）。
@@ -1930,41 +2306,70 @@ fn process_alive(_pid: u32) -> bool {
     false
 }
 
-/// 获取跨进程构建锁。成功返回锁文件路径（Drop 时删除）。
-fn acquire_build_lock_file() -> Result<Option<std::path::PathBuf>, String> {
-    use std::io::Write;
+/// 获取跨进程构建锁。成功返回 (锁文件路径, 本 Guard 的 token)，Drop 时按 token 删除。
+fn acquire_build_lock_file() -> Result<(std::path::PathBuf, String), String> {
     let path = build_lock_path();
+    acquire_build_lock_at(&path)
+}
+
+/// 同上，但锁文件路径由调用方给出。
+///
+/// 独立成函数是为了让测试直接指定路径：`FLASHDIR_BUILD_LOCK` 是进程级环境变量，
+/// 多个并行测试争用同一个变量会互相踩（偶发失败），而这里只需要一个临时文件。
+fn acquire_build_lock_at(path: &std::path::Path) -> Result<(std::path::PathBuf, String), String> {
+    use std::io::Write;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
     }
+    let mine = BuildLockInfo {
+        pid: std::process::id(),
+        started_at: chrono::Utc::now().timestamp().max(0) as u64,
+        token: uuid::Uuid::new_v4().simple().to_string(),
+    };
     for attempt in 0..2 {
         match std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
-            .open(&path)
+            .open(path)
         {
             Ok(mut file) => {
-                let _ = writeln!(file, "{}", std::process::id());
-                return Ok(Some(path));
+                // 内容必须写成功才算"拿到锁"：只有 pid 的空文件谁都判断不了，
+                // 反而会卡住所有实例（宁可失败重试，也不要留下半截锁）。
+                if let Err(e) = file.write_all(mine.to_file_text().as_bytes()) {
+                    drop(file);
+                    let _ = std::fs::remove_file(path);
+                    return Err(format!("无法写入索引构建锁: {e}"));
+                }
+                return Ok((path.to_path_buf(), mine.token.clone()));
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let pid = std::fs::read_to_string(&path)
+                let recorded = std::fs::read_to_string(path)
                     .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok());
-                let alive = pid.map(process_alive).unwrap_or(false);
-                let fresh = std::fs::metadata(&path)
+                    .and_then(|text| BuildLockInfo::parse(&text));
+                let alive = recorded.as_ref().is_some_and(|info| process_alive(info.pid));
+                let mtime_stale = std::fs::metadata(path)
                     .and_then(|meta| meta.modified())
                     .ok()
                     .and_then(|time| time.elapsed().ok())
-                    .map(|age| age.as_secs() < BUILD_LOCK_STALE_SECS)
+                    .map(|age| age.as_secs() >= BUILD_LOCK_STALE_SECS)
                     .unwrap_or(false);
-                if attempt == 0 && (!alive || !fresh) {
-                    let _ = std::fs::remove_file(&path);
+                if attempt == 0 && may_take_over(recorded.is_some(), alive, mtime_stale) {
+                    if let Some(info) = &recorded {
+                        // 接管是"跨实例改状态"的行为，必须留痕（含旧持有者的 pid/时刻）
+                        crate::diag::log_line(&format!(
+                            "[BuildLock] 接管残留构建锁：pid={} started_at={}",
+                            info.pid, info.started_at
+                        ));
+                    }
+                    let _ = std::fs::remove_file(path);
                     continue;
                 }
-                return Err(match pid {
-                    Some(pid) if alive => format!(
-                        "另一个 FlashDir 实例（pid {pid}）正在构建索引，请等它完成后重试"
+                return Err(match recorded {
+                    Some(info) if alive => format!(
+                        "另一个 FlashDir 实例（pid {}）正在构建索引，请等它完成后重试",
+                        info.pid
                     ),
                     _ => String::from("索引构建锁被占用（疑似残留锁文件），请稍后重试"),
                 });
@@ -1991,7 +2396,19 @@ struct DeltaSink {
 
 impl DeltaSink {
     fn flush(&self) {
-        let cache = crate::disk_cache::DiskCache::instance();
+        self.flush_to(&crate::disk_cache::DiskCache::instance());
+    }
+
+    /// 落库的实参化版本（测试可指向临时库，不必碰用户真实的 cache_v2.db）。
+    ///
+    /// **顺序是契约：先删后插。** 同一路径同时出现在 `removals` 与 `upserts` 里是
+    /// 正常现象 —— `repath_subtree` 会同时登记"旧路径删除 + 新路径写入"，文件"删了
+    /// 又建"也走同一条路。倒过来执行会把刚写进去的条目再删掉，磁盘索引上这条路径
+    /// 就永久缺了（重启后搜索与界面不一致，且只有重建索引能恢复）。
+    ///
+    /// 空 sink 必须是无操作：`sync_usn` 每个盘都会 flush 一次，没有变更时不该产生
+    /// 任何 SQL（`remove_global_index_by_paths` 内部也各自挡了空列表，这里是第二道）。
+    fn flush_to(&self, cache: &crate::disk_cache::DiskCache) {
         // 旧实现用 `let _ = ...` 静默吞掉错误：内存索引已经更新而磁盘索引没有，
         // 两者会长期分叉且没有任何线索。这里至少各留一条日志，便于诊断"重启后
         // 搜索与界面不一致"这类问题。
@@ -2010,6 +2427,16 @@ impl DeltaSink {
             }
         }
     }
+}
+
+/// Windows FILETIME（自 1601-01-01 起的 100ns 计数）→ Unix 秒。
+///
+/// 旧实现直接用 `timestamp / 10_000_000` 当 mtime：那是"自 1601 年起"的秒数，
+/// 比 Unix 秒多 11644473600（约 369 年），于是兜底 mtime 落在未来 ——
+/// `mtime:<1d` 会把这些条目当成"刚刚修改过"，时间展示也完全错乱。
+fn filetime_to_unix_secs(filetime: i64) -> i64 {
+    const FILETIME_UNIX_EPOCH_DIFF_SECS: i64 = 11_644_473_600;
+    (filetime / 10_000_000).saturating_sub(FILETIME_UNIX_EPOCH_DIFF_SECS)
 }
 
 /// 卷内相对路径 → 索引里的绝对路径（`C:/Users/...`）
@@ -2076,9 +2503,10 @@ impl GlobalIndex {
             return Err(String::from("索引正在构建中，请等当前任务完成"));
         }
         match acquire_build_lock_file() {
-            Ok(lock_path) => Ok(IndexBuildGuard {
+            Ok((lock_path, token)) => Ok(IndexBuildGuard {
                 index: self,
-                lock_path,
+                lock_path: Some(lock_path),
+                token,
             }),
             Err(e) => {
                 self.building.store(false, Ordering::SeqCst);
@@ -2214,7 +2642,7 @@ impl GlobalIndex {
         self.remove_prefixes_batch(&sink.dir_prefixes.clone(), &mut sink, &mut report);
         sink.flush();
 
-        if report.applied > 0 || !report.stale.is_empty() || report.backlog {
+        if report.applied > 0 || report.skipped > 0 || !report.stale.is_empty() || report.backlog {
             let mut meta = self.meta.write();
             meta.usn.checkpoints = checkpoints;
             for drive in &report.stale {
@@ -2266,7 +2694,7 @@ impl GlobalIndex {
                 report.backlog = true;
                 // 预算/时限用尽而停止：未配对的改名按"旧前缀已失效"清理，避免留下
                 // 指向不存在路径的条目。
-                self.flush_pending_dir_renames(&mut pending_dir_renames, sink, report);
+                self.flush_pending_dir_renames(drive, &mut pending_dir_renames, sink, report);
                 return Ok(());
             }
             let delta =
@@ -2275,16 +2703,16 @@ impl GlobalIndex {
                     Err(crate::fs::UsnReadError::WindowExpired)
                     | Err(crate::fs::UsnReadError::JournalReset)
                     | Err(crate::fs::UsnReadError::VolumeChanged) => {
-                        self.flush_pending_dir_renames(&mut pending_dir_renames, sink, report);
+                        self.flush_pending_dir_renames(drive, &mut pending_dir_renames, sink, report);
                         return Err(());
                     }
                     Err(crate::fs::UsnReadError::Io(e)) => {
                         if e.kind() == std::io::ErrorKind::InvalidData {
-                            self.flush_pending_dir_renames(&mut pending_dir_renames, sink, report);
+                            self.flush_pending_dir_renames(drive, &mut pending_dir_renames, sink, report);
                             return Err(());
                         }
                         crate::diag::log_line(&format!("[USN] {drive}: 读取增量失败: {e}"));
-                        self.flush_pending_dir_renames(&mut pending_dir_renames, sink, report);
+                        self.flush_pending_dir_renames(drive, &mut pending_dir_renames, sink, report);
                         return Ok(());
                     }
                 };
@@ -2303,7 +2731,7 @@ impl GlobalIndex {
             };
             consumed += changes.len();
             for change in &changes {
-                self.apply_one_change(
+                match self.apply_one_change(
                     drive,
                     scanner,
                     change,
@@ -2311,14 +2739,26 @@ impl GlobalIndex {
                     sink,
                     parent_cache,
                     &mut pending_dir_renames,
-                );
+                ) {
+                    ChangeOutcome::Applied => report.applied += 1,
+                    ChangeOutcome::Ignored => {}
+                    ChangeOutcome::Skipped => {
+                        report.skipped += 1;
+                        // checkpoint 会越过这条记录（变更实际上丢了），
+                        // 日志是唯一可追溯的痕迹
+                        crate::diag::log_line(&format!(
+                            "[USN] {drive}: 跳过无法解析的变更 frn={} usn={} reason=0x{:x} name={}",
+                            change.file_ref, change.usn, change.reason, change.name
+                        ));
+                    }
+                }
             }
 
             checkpoint.next_usn = next_usn;
             if changes.is_empty() {
                 // 本盘已追平：此时仍未等到 NEW_NAME 的目录改名才是真的"没有配对"，
                 // 旧前缀下的条目已指向不存在的路径，整体移除。
-                self.flush_pending_dir_renames(&mut pending_dir_renames, sink, report);
+                self.flush_pending_dir_renames(drive, &mut pending_dir_renames, sink, report);
                 return Ok(());
             }
         }
@@ -2379,7 +2819,7 @@ impl GlobalIndex {
         sink: &mut DeltaSink,
         report: &mut UsnSyncReport,
     ) {
-        self.bump_generation();
+        // 这里不再提前 +1：真正的删除由 remove_path_internal 逐条落定后各自 +1
         if prefixes.is_empty() {
             return;
         }
@@ -2402,15 +2842,31 @@ impl GlobalIndex {
 
     /// 目录改名：把旧前缀下的条目整体改挂到新前缀。
     /// 条目过多时放弃（返回 false），交由重建索引处理。
-    /// 处理"还在等配对 NEW_NAME"的目录改名：旧前缀下的条目已指向不存在的路径，整体移除。
+    ///
+    /// 处理"还在等配对 NEW_NAME"的目录改名：旧前缀已经不存在，但**不能当成删除静默吞掉**。
+    ///
+    /// 旧实现直接按目录删除清理旧前缀：新目录随后因为 repath_subtree 的 known 前置检查
+    /// 判定"没有子树要重挂"而连自己都不写入 —— 用户看到的是整棵子树凭空消失，
+    /// 界面上没有任何提示（索引与实际长期不一致）。现在照旧清理失效的旧路径，
+    /// 但必须把该盘标成 stale（界面提示 + 走全量重建），让丢数据变成可见事件。
     fn flush_pending_dir_renames(
         &self,
+        drive: char,
         pending: &mut HashMap<u64, String>,
         sink: &mut DeltaSink,
         report: &mut UsnSyncReport,
     ) {
+        if pending.is_empty() {
+            return;
+        }
         for (_, old_path) in std::mem::take(pending) {
+            crate::diag::log_line(&format!(
+                "[USN] {drive}: 目录改名未配对（旧路径 {old_path}），标记该盘需重建索引"
+            ));
             self.record_removal(&old_path, true, sink, report);
+        }
+        if !report.stale.contains(&drive) {
+            report.stale.push(drive);
         }
     }
 
@@ -2427,7 +2883,11 @@ impl GlobalIndex {
         if old_prefix.is_empty() || old_prefix == new_prefix {
             return true;
         }
-        // 目录本身不在索引里就没有子树要重挂（否则下面的全量扫描白跑一遍）
+        // 目录本身不在索引里就没有子树要重挂（否则下面的全量扫描白跑一遍）。
+        // 但**必须返回 false**，让调用方继续把新目录本身写进索引：旧实现返回 true，
+        // 调用方直接 return，于是"旧目录已不在索引"时新目录也不会被写入 ——
+        // 目录改名后整棵子树在索引里静默消失（配合 flush_pending_dir_renames 的
+        // 未配对清理尤其明显）。返回 false 只是跳过重挂扫描，代价是一次普通 upsert。
         {
             let entries = self.entries.read();
             let by_path = self.by_path.read();
@@ -2440,7 +2900,7 @@ impl GlobalIndex {
                         .is_some_and(|entry| entry.path == old_prefix)
                 });
             if !known {
-                return true;
+                return false;
             }
         }
         let moved: Vec<IndexEntry> = {
@@ -2496,6 +2956,22 @@ impl GlobalIndex {
         true
     }
 }
+
+/// 单条 USN 变更的处理结果（决定 applied / skipped 计数）。
+///
+/// 只有真正落到内存索引（增 / 删 / 改 / 重挂 / 登记待重挂）的记录才算 Applied。
+/// checkpoint 是按"读到的记录"推进的，把解析失败被跳过的记录也算进 applied，
+/// 会让"应用 N 条"掩盖真实遗漏 —— 那些变更就永久丢失且不留任何痕迹。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChangeOutcome {
+    /// 已落到内存索引
+    Applied,
+    /// 与索引无关的记录（系统活动 / 临时文件等）：不计数
+    Ignored,
+    /// 需要应用但路径解析失败而跳过：checkpoint 仍会前进，必须单独计数并留日志
+    Skipped,
+}
+
 impl GlobalIndex {
     /// 应用单条 USN 变更
     #[allow(clippy::too_many_arguments)]
@@ -2508,7 +2984,7 @@ impl GlobalIndex {
         sink: &mut DeltaSink,
         parent_cache: &mut HashMap<u64, Option<String>>,
         pending_dir_renames: &mut HashMap<u64, String>,
-    ) {
+    ) -> ChangeOutcome {
         use crate::fs::{
             USN_REASON_BASIC_INFO_CHANGE, USN_REASON_DATA_EXTEND, USN_REASON_DATA_OVERWRITE,
             USN_REASON_DATA_TRUNCATION, USN_REASON_FILE_CREATE, USN_REASON_FILE_DELETE,
@@ -2525,48 +3001,66 @@ impl GlobalIndex {
                 | USN_REASON_DATA_EXTEND
                 | USN_REASON_DATA_TRUNCATION
                 | USN_REASON_BASIC_INFO_CHANGE);
+        // 不再在本函数入口累加 applied：解析失败的记录会被跳过，
+        // 而 checkpoint 照样前进，计成 applied 会掩盖真实的遗漏（见 ChangeOutcome）。
         if interesting == 0 {
-            return;
+            return ChangeOutcome::Ignored;
         }
         let is_dir = change.attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-        report.applied += 1;
 
         // 删除与"改名旧名"：按 父目录当前路径 + 记录里的名字 还原旧路径
         if reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME) != 0 {
-            if let Some(old_path) = self
+            let old_path = self
                 .path_of(drive, scanner, change.parent_ref, parent_cache)
-                .map(|parent| join_child(&parent, &change.name))
-            {
-                if is_dir && reason & USN_REASON_RENAME_OLD_NAME != 0 {
-                    // 目录改名：等 NEW_NAME 记录做整体重挂，先不动索引
-                    pending_dir_renames.insert(change.file_ref, old_path);
-                    return;
+                .map(|parent| join_child(&parent, &change.name));
+            match old_path {
+                Some(old_path) => {
+                    if is_dir && reason & USN_REASON_RENAME_OLD_NAME != 0 {
+                        // 目录改名：等 NEW_NAME 记录做整体重挂，先不动索引。
+                        // 登记本身就视为已处理：即使最终没配上 NEW_NAME，
+                        // flush_pending_dir_renames 会标 stale 并清理旧前缀。
+                        pending_dir_renames.insert(change.file_ref, old_path);
+                        return ChangeOutcome::Applied;
+                    }
+                    self.record_removal(&old_path, is_dir, sink, report);
                 }
-                self.record_removal(&old_path, is_dir, sink, report);
+                None if reason & USN_REASON_FILE_DELETE != 0 => {
+                    // 父目录路径都解析不出来：既删不掉也补不回来，这条变更实际丢失。
+                    // 计入 skipped 并留日志，而不是混进 applied。
+                    return ChangeOutcome::Skipped;
+                }
+                // 改名旧名解析失败不致命：下面还会按 FRN 写回"当前路径"，
+                // 新路径落库后旧路径的残留留给全量重建纠正。
+                None => {}
             }
             if reason & USN_REASON_FILE_DELETE != 0 {
-                return;
+                return ChangeOutcome::Applied;
             }
         }
 
         // 新建 / 改名后 / 数据与基本信息变更：按 FRN 解析"当前"路径后写回
         let Some(current) = self.path_of(drive, scanner, change.file_ref, parent_cache) else {
-            return;
+            // FRN → 路径解析失败（文件已被删除 / MFT 读取失败）：本条跳过，
+            // 但 checkpoint 仍会前进，必须计入 skipped 才能被看见。
+            return ChangeOutcome::Skipped;
         };
         let metadata = match std::fs::metadata(&current) {
             Ok(metadata) => metadata,
             Err(_) => {
                 // 路径已不存在（删除记录缺失或竞态）：按删除处理
                 self.record_removal(&current, is_dir, sink, report);
-                return;
+                return ChangeOutcome::Applied;
             }
         };
         let is_dir_now = metadata.is_dir();
         if is_dir_now && reason & USN_REASON_RENAME_NEW_NAME != 0 {
             if let Some(old_path) = pending_dir_renames.remove(&change.file_ref) {
                 if self.repath_subtree(drive, &old_path, &current, sink, report) {
-                    return;
+                    return ChangeOutcome::Applied;
                 }
+                // 返回 false：没有子树可重挂（或条目过多已标 stale）。
+                // 绝不能就此收工 —— 至少要把新目录本身写进索引（下面统一 upsert），
+                // 否则目录改名后新目录永远不存在，表现为整棵子树静默消失。
             }
         }
         let name = current.rsplit('/').next().unwrap_or("").to_string();
@@ -2576,11 +3070,12 @@ impl GlobalIndex {
             .ok()
             .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
-            .unwrap_or(change.timestamp / 10_000_000);
+            .unwrap_or_else(|| filetime_to_unix_secs(change.timestamp));
         let entry = IndexEntry::new(current, name.to_lowercase().into(), size, is_dir_now, mtime);
         self.upsert_internal(entry.clone());
         sink.upserts.push(entry);
         report.upserts += 1;
+        ChangeOutcome::Applied
     }
 }
 static GLOBAL_INDEX: OnceLock<GlobalIndex> = OnceLock::new();
@@ -3769,6 +4264,822 @@ mod tests {
         assert!(is_same_or_child("C:/", "C:/Windows"));
         assert!(is_same_or_child("C:/", "C:/"));
     }
+
+    /// 回归：查询缓存只能用"入口捕获的代次"打标，代次已变时必须拒写。
+    ///
+    /// 旧实现算完再 generation.load() 一次给缓存打标：扫描期间若发生 USN 增量同步，
+    /// 这批基于旧内容算出的结果会被标成**新代次**，之后所有翻页都命中它，
+    /// 直到索引下一次变化 —— 表现就是搜索长期陈旧，且没有任何自愈机会。
+    #[test]
+    fn query_cache_uses_entry_snapshot_generation() {
+        let idx = empty_instance_for_test();
+        idx.upsert(IndexEntry::new(
+            "C:/docs/a.pdf".to_string(),
+            "a.pdf".into(),
+            10,
+            false,
+            0,
+        ));
+        let snapshot = idx.generation.load(Ordering::Acquire);
+        // 扫描期间的"现在"：这批结果对应快照代次的内容
+        let stale = idx.search_with_filter("pdf", 10);
+        assert_eq!(stale.len(), 1);
+
+        // 扫描结束后、写缓存之前，索引被增量同步改动了
+        idx.upsert(IndexEntry::new(
+            "C:/docs/b.pdf".to_string(),
+            "b.pdf".into(),
+            20,
+            false,
+            0,
+        ));
+        assert_ne!(idx.generation.load(Ordering::Acquire), snapshot);
+
+        assert!(
+            !idx.cache_query_page(snapshot, "pdf", stale, 1),
+            "代次已变时必须拒绝写缓存（否则旧结果会被标成新代次）"
+        );
+        // 缓存里仍是快照代次那一份，绝不会被改成"当前代次"
+        {
+            let cache = idx.query_cache.lock();
+            let cache = cache.as_ref().expect("快照代次那次查询应当已经写入了缓存");
+            assert_eq!(cache.generation, snapshot, "缓存代次被改成了写入时刻的代次");
+            assert_eq!(cache.total, 1, "旧快照的结果被当成了当前代次的结果");
+        }
+
+        // 代次一致时正常写入，且标的是传入的快照值
+        let now = idx.generation.load(Ordering::Acquire);
+        let (fresh_entries, fresh_total) = idx.search_internal("pdf", 100);
+        assert!(idx.cache_query_page(now, "pdf", fresh_entries, fresh_total));
+        assert_eq!(
+            idx.query_cache.lock().as_ref().map(|c| c.generation),
+            Some(now)
+        );
+
+        // 对外行为：代次前进后必须重算，不能把旧缓存喂给调用方
+        let (page, total) = idx.search_with_filter_paged("pdf", 10, 0);
+        assert_eq!(total, 2, "缓存未随代次失效，仍返回旧结果集");
+        assert_eq!(page.len(), 2);
+    }
+
+    /// 回归：代次必须在**数据落定之后**前进，否则搜索会在"代次已预支、数据还没变"
+    /// 的空档里用旧内容算完，把旧结果标成新代次（见上一个测试）。
+    ///
+    /// 这里用"主线程占住 entries 读锁 + 写线程在 upsert 里阻塞"稳定复现那个空档：
+    /// 写者拿到写锁才允许推进代次，所以读锁未释放前代次必须纹丝不动。
+    /// 旧实现（upsert 开头就 +1）会在这个窗口里看到代次已经前进。
+    #[test]
+    fn generation_never_advances_before_data_is_visible() {
+        use std::time::Duration;
+
+        for _round in 0..10 {
+            let idx = empty_instance_for_test();
+            idx.upsert(IndexEntry::new(
+                "C:/seed.txt".to_string(),
+                "seed.txt".into(),
+                1,
+                false,
+                0,
+            ));
+            let before = idx.generation.load(Ordering::Acquire);
+            let (started_tx, started_rx) = mpsc::channel::<()>();
+
+            let guard = idx.entries.read(); // 占住读锁：写线程会停在 entries.write()
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    started_tx.send(()).ok();
+                    idx.upsert(IndexEntry::new(
+                        "C:/new.txt".to_string(),
+                        "new.txt".into(),
+                        2,
+                        false,
+                        0,
+                    ));
+                });
+                started_rx.recv().expect("写线程没起来");
+                std::thread::sleep(Duration::from_millis(15));
+                assert_eq!(
+                    idx.generation.load(Ordering::Acquire),
+                    before,
+                    "写者还没拿到写锁（数据不可见），代次就已经前进了"
+                );
+                drop(guard);
+            });
+            // 数据落定后恰好 +1
+            assert_eq!(idx.generation.load(Ordering::Acquire), before + 1);
+        }
+    }
+
+    /// 回归：构建锁的夺取判据只能是"pid 已不存在"。
+    ///
+    /// 旧判据 !alive || !fresh 会在构建超过 BUILD_LOCK_STALE_SECS 后把仍在跑的构建的锁
+    /// 抢走（慢盘全盘构建超过 30 分钟是常态），两个实例并发构建、峰值内存翻倍。
+    #[test]
+    fn build_lock_takeover_policy_is_pid_based() {
+        // pid 还活着：无论锁文件多旧都不夺
+        assert!(!may_take_over(true, true, false));
+        assert!(
+            !may_take_over(true, true, true),
+            "长构建（锁文件超时但进程存活）不该被夺锁"
+        );
+        // pid 已不存在：可以接管残留锁
+        assert!(may_take_over(true, false, false));
+        assert!(may_take_over(true, false, true));
+        // 读不出 pid（写了一半 / 损坏）：必须同时超时，避免抢走刚 create 的活锁
+        assert!(!may_take_over(false, false, false));
+        assert!(may_take_over(false, false, true));
+    }
+
+    /// 回归：构建超过 STALE 时限但持有进程仍存活时，第二个实例必须被拒绝，
+    /// 且**不能**动别人的锁文件（旧实现会删掉它再重建）。
+    #[test]
+    fn build_lock_is_not_stolen_from_live_process_when_stale() {
+        use std::time::Duration;
+
+        let lock = std::env::temp_dir().join(format!(
+            "flashdir-build-lock-live-{}-{}.lock",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&lock);
+        // 模拟"另一个在跑的实例"：pid 是本进程（必然存活），token 不是我们的
+        std::fs::write(
+            &lock,
+            format!("{}\n{}\nforeign-token\n", std::process::id(), 1),
+        )
+        .unwrap();
+        // 把 mtime 拨到 STALE 之前 1 分钟以上：旧实现只看 freshness
+        let old = std::time::SystemTime::now() - Duration::from_secs(BUILD_LOCK_STALE_SECS + 60);
+        std::fs::File::options()
+            .write(true)
+            .open(&lock)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let err = acquire_build_lock_at(&lock)
+            .expect_err("活进程持锁时必须拒绝（哪怕锁文件已超时）");
+        assert!(err.contains("正在构建索引"), "实际: {err}");
+        // 别人的锁文件必须原样保留
+        let text = std::fs::read_to_string(&lock).expect("锁文件不该被删掉");
+        let info = BuildLockInfo::parse(&text).expect("锁文件应仍可解析");
+        assert_eq!(info.token, "foreign-token", "活进程的锁被改写/夺走了");
+        let _ = std::fs::remove_file(&lock);
+    }
+
+    /// 回归：Drop 只能删自己写的锁文件。
+    ///
+    /// 旧实现无条件 remove_file：构建被接管后，原实例退出时会删掉**接管者**的锁，
+    /// 第三个实例随即也能拿到锁（并发构建）。
+    #[test]
+    fn build_lock_drop_only_removes_own_lock() {
+        let idx = empty_instance_for_test();
+        let lock = std::env::temp_dir().join(format!(
+            "flashdir-build-lock-drop-{}-{}.lock",
+            std::process::id(),
+            uuid::Uuid::new_v4().simple()
+        ));
+        let _ = std::fs::remove_file(&lock);
+
+        // 1) 自己写的锁：正常删除
+        let (path, token) = acquire_build_lock_at(&lock).expect("空路径应当能拿到锁");
+        drop(IndexBuildGuard {
+            index: &idx,
+            lock_path: Some(path),
+            token,
+        });
+        assert!(!lock.exists(), "自己写的锁应当在 Drop 时删除");
+
+        // 2) 锁已被别的实例接管（token 变了）：绝不能删
+        let (path, token) = acquire_build_lock_at(&lock).expect("锁已被删，应当能重新拿到");
+        let taken_over = format!("{}\n{}\ntaker-token\n", std::process::id(), 2);
+        std::fs::write(&lock, taken_over).unwrap();
+        drop(IndexBuildGuard {
+            index: &idx,
+            lock_path: Some(path),
+            token,
+        });
+        assert!(
+            lock.exists(),
+            "接管者的锁被原实例删掉了（第三个实例会趁机并发构建）"
+        );
+        let _ = std::fs::remove_file(&lock);
+    }
+
+    // ─── 写侧（快照 / USN delta）──────────────────────────
+    //
+    // 这一组是仓库里最大的缺口：USN 写入链路（DeltaSink → disk_cache）此前没有任何
+    // 直接测试，只有"未配对就 stale"这类旁证。全部用临时缓存库，绝不碰用户真实的
+    // cache_v2.db（global_search 的生产入口走 DiskCache::instance()）。
+
+    /// 独立临时缓存库：返回实例与它所在的目录（收尾连同文件一起删）。
+    fn temp_cache(tag: &str) -> (crate::disk_cache::DiskCache, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "flashdir-gs-{tag}-{}-{}",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let cache = crate::disk_cache::DiskCache::open(dir.join("cache_v2.db")).expect("打开测试库");
+        (cache, dir)
+    }
+
+    fn cleanup_cache(dir: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// 造一条索引条目（name_lower 按生产不变式从 path 末段派生）。
+    fn entry(path: &str, size: i64, is_dir: bool) -> IndexEntry {
+        let name_lower = path.rsplit('/').next().unwrap_or(path).to_lowercase();
+        IndexEntry::new(path.to_string(), name_lower.into(), size, is_dir, 0)
+    }
+
+    /// `DeltaSink::flush` 的顺序契约：**先删后插**。
+    ///
+    /// 同一路径既在 `removals` 又在 `upserts` 里是正常现象（`repath_subtree` 会同时
+    /// 登记"旧路径删除 + 新路径写入"，文件"删了又建"同理）。倒过来执行会把刚写进去
+    /// 的条目再删掉 —— 磁盘索引上这条路径永久缺失，只有重建索引能恢复。
+    #[test]
+    fn delta_sink_flush_applies_removals_before_upserts() {
+        let (cache, dir) = temp_cache("delta-order");
+        let old = [
+            entry("C:/keep.txt", 10, false),
+            entry("C:/gone.txt", 20, false),
+            entry("C:/both.txt", 30, false),
+        ];
+        cache.upsert_global_index_entries(&old).unwrap();
+
+        let mut sink = DeltaSink::default();
+        sink.removals.push(String::from("C:/gone.txt"));
+        sink.removals.push(String::from("C:/both.txt"));
+        sink.upserts.push(entry("C:/both.txt", 99, false));
+        sink.upserts.push(entry("C:/new.txt", 50, false));
+        sink.flush_to(&cache);
+
+        let after: HashMap<String, (i64, bool)> = cache
+            .load_global_index()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, (e.size, e.is_dir)))
+            .collect();
+        assert_eq!(
+            after.len(),
+            3,
+            "keep + both（重写） + new，gone 必须消失: {after:?}"
+        );
+        assert_eq!(
+            after.get("C:/both.txt"),
+            Some(&(99, false)),
+            "先插后删会把刚写进去的条目删掉（重挂/删了又建都会踩到）"
+        );
+        assert!(!after.contains_key("C:/gone.txt"), "删除必须生效");
+        assert!(after.contains_key("C:/keep.txt"), "无关条目不能被牵连");
+        assert!(after.contains_key("C:/new.txt"), "新增必须落库");
+
+        // 内存侧按同一顺序重放（sync_usn 里内存是即时更新的，落库只是重放这批操作）：
+        // 最终 entries 必须与磁盘一致，且同一路径以"插"为准。
+        let idx = empty_instance_for_test();
+        for e in &old {
+            idx.upsert(e.clone());
+        }
+        for path in &sink.removals {
+            idx.remove_by_path(path);
+        }
+        for e in &sink.upserts {
+            idx.upsert(e.clone());
+        }
+        let mem: HashMap<String, (i64, bool)> = idx
+            .entries
+            .read()
+            .iter()
+            .map(|e| (e.path.clone(), (e.size, e.is_dir)))
+            .collect();
+        assert_eq!(mem, after, "内存与磁盘的最终状态必须一致");
+        assert_eq!(
+            idx.search_with_filter("both.txt", 10)
+                .first()
+                .map(|e| e.size),
+            Some(99),
+            "同一路径既删又插时以插为准"
+        );
+        cleanup_cache(&dir);
+    }
+
+    /// 空 sink 的 flush 必须是 no-op：`sync_usn` 每个盘都会 flush 一次，
+    /// 没有变更时不该产生任何 SQL（尤其不能整表清空）。
+    #[test]
+    fn empty_delta_sink_flush_is_noop() {
+        let (cache, dir) = temp_cache("delta-empty");
+        cache
+            .upsert_global_index_entries(&[entry("C:/seed.txt", 1, false)])
+            .unwrap();
+
+        let sink = DeltaSink::default();
+        assert!(
+            sink.removals.is_empty() && sink.upserts.is_empty() && sink.dir_prefixes.is_empty(),
+            "前置条件：空 sink"
+        );
+        sink.flush_to(&cache);
+
+        let after = cache.load_global_index().unwrap();
+        assert_eq!(after.len(), 1, "空 sink 的 flush 不能动磁盘索引");
+        assert_eq!(after[0].path, "C:/seed.txt");
+        cleanup_cache(&dir);
+    }
+
+    /// `dir_prefixes` 必须在 flush **之前**展开成确切路径（`sync_usn` 里的顺序）。
+    ///
+    /// 前缀本身永远不进 `removals`（`DELETE ... LIKE` 是整表扫描），所以展开这一步
+    /// 漏掉的话：内存里子树删了、磁盘上却还在 —— 下次启动索引里全是不存在的路径。
+    #[test]
+    fn dir_prefixes_are_expanded_to_concrete_removals_before_flush() {
+        let (cache, dir) = temp_cache("delta-prefix");
+        let rows = [
+            ("C:/old", true),
+            ("C:/old/a.txt", false),
+            ("C:/old/sub", true),
+            ("C:/old/sub/b.txt", false),
+            ("C:/keep.txt", false),
+        ];
+        let idx = empty_instance_for_test();
+        let mut disk = Vec::new();
+        for (path, is_dir) in rows {
+            let e = entry(path, 1, is_dir);
+            idx.upsert(e.clone());
+            disk.push(e);
+        }
+        cache.upsert_global_index_entries(&disk).unwrap();
+
+        let mut sink = DeltaSink::default();
+        let mut report = UsnSyncReport::default();
+        sink.dir_prefixes.push(String::from("C:/old"));
+        // 与 sync_usn 完全同一顺序：先按前缀批量移除（展开成确切路径），再 flush
+        let prefixes = sink.dir_prefixes.clone();
+        idx.remove_prefixes_batch(&prefixes, &mut sink, &mut report);
+
+        assert_eq!(idx.entries_len(), 1, "子树必须整体从内存索引消失");
+        assert_eq!(report.removals, 4, "命中 4 条：目录本身 + 两级子路径");
+        // 前缀在这里被**展开**成确切路径再交给落库：目录本身也是确切路径之一。
+        // flush 只认 `removals`，`dir_prefixes` 不参与落库（前缀 DELETE 是整表扫描）。
+        assert_eq!(sink.removals.len(), 4, "每条命中路径都要登记确切删除");
+        for path in ["C:/old", "C:/old/a.txt", "C:/old/sub", "C:/old/sub/b.txt"] {
+            assert!(
+                sink.removals.iter().any(|p| p == path),
+                "缺少确切删除 {path}（实际: {:?}）",
+                sink.removals
+            );
+        }
+        assert_eq!(sink.dir_prefixes, vec![String::from("C:/old")], "前缀仍留在 sink 上（不参与落库）");
+
+        sink.flush_to(&cache);
+        let after: Vec<String> = cache
+            .load_global_index()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(
+            after,
+            vec![String::from("C:/keep.txt")],
+            "磁盘上旧前缀下的条目必须全部消失"
+        );
+        cleanup_cache(&dir);
+    }
+
+    /// 流式载入（`load_from_cache_chunked`）的端到端断言：entries 顺序 == 磁盘顺序，
+    /// 计数与状态与"一次性整批载入"等价。
+    ///
+    /// 分页与 top-K 的确定性依赖"entries 顺序 == 磁盘顺序"，所以这里用 1/2/3 条一块
+    /// 把多块路径跑起来，再与 `load_global_index` 的整表顺序逐条比对；同时钉住
+    /// 文件/目录计数（Ready 状态下前端直接展示这两个数）。
+    #[test]
+    fn load_from_cache_keeps_disk_order_across_chunks() {
+        let (cache, dir) = temp_cache("load-order");
+        // 插入顺序与字典序相反：SQLite 走 path 主键索引扫描，顺序断言才有牙
+        let disk_rows: Vec<IndexEntry> = (0..23i64)
+            .rev()
+            .map(|i| entry(&format!("C:/load/{i:03}.bin"), i, i % 4 == 0))
+            .collect();
+        cache.upsert_global_index_entries(&disk_rows).unwrap();
+        let expected: Vec<(String, i64, bool)> = cache
+            .load_global_index()
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.path, e.size, e.is_dir))
+            .collect();
+        let dirs = 6; // i % 4 == 0 且 i < 23：0/4/8/12/16/20
+        let files = 23 - dirs;
+
+        for chunk in [1usize, 2, 3, 100] {
+            let idx = empty_instance_for_test();
+            idx.load_from_cache_chunked(&cache, chunk);
+            let got: Vec<(String, i64, bool)> = idx
+                .entries
+                .read()
+                .iter()
+                .map(|e| (e.path.clone(), e.size, e.is_dir))
+                .collect();
+            assert_eq!(got, expected, "块大小 {chunk}：entries 顺序必须与磁盘顺序一致");
+            assert_eq!(idx.by_path.read().len(), disk_rows.len(), "by_path 必须一条不少");
+            assert_eq!(
+                idx.name_index
+                    .read()
+                    .values()
+                    .map(|bucket| bucket.len())
+                    .sum::<usize>(),
+                disk_rows.len(),
+                "分桶必须覆盖全部条目（漏桶会让前缀快路径查不到）"
+            );
+            // 前缀快路径依赖 name_index 分桶：收尾建表漏了桶就会恒 0 命中
+            assert!(
+                idx.search_with_filter("021*", 10)
+                    .iter()
+                    .any(|e| e.path == "C:/load/021.bin"),
+                "前缀查询必须命中（name_index 分桶在收尾建成）"
+            );
+            assert_eq!(idx.file_count.load(Ordering::Relaxed), files);
+            assert_eq!(idx.dir_count.load(Ordering::Relaxed), dirs);
+            match idx.state() {
+                IndexState::Ready(data) => {
+                    assert_eq!(data.file_count, files);
+                    assert_eq!(data.dir_count, dirs);
+                }
+                other => panic!("载入完成后状态必须是 Ready，实际 {other:?}"),
+            }
+            // 重复载入必须被状态挡住（不会把同一条路径再插一遍）
+            idx.load_from_cache_chunked(&cache, chunk);
+            assert_eq!(idx.entries_len(), disk_rows.len(), "重复载入不能产生重复条目");
+        }
+        cleanup_cache(&dir);
+    }
+
+    /// 畸形路径修复必须在**建内存索引之前**完成（不是"先整表读进 Vec、修复后再重读"）。
+    ///
+    /// 旧实现的第二次整表载入是纯浪费（310 万条约 2.5s）；改成"先修复、再流式建索引"
+    /// 后，进内存的仍然是修好的数据，脏路径不会出现在搜索结果里。
+    #[test]
+    fn load_repairs_corrupt_paths_before_building_index() {
+        let (cache, dir) = temp_cache("load-repair");
+        let corrupt = r"C:\root/C:/root/x.txt";
+        let fixed = "C:/root/x.txt";
+        cache
+            .upsert_global_index_entries(&[entry(corrupt, 7, false)])
+            .unwrap();
+
+        let idx = empty_instance_for_test();
+        idx.load_from_cache(&cache);
+        let paths: Vec<String> = idx.entries.read().iter().map(|e| e.path.clone()).collect();
+        assert_eq!(paths, vec![String::from(fixed)], "脏路径必须修复后才进索引");
+        assert!(
+            idx.meta.read().path_repair_done,
+            "修复过一次要记下来，否则每次启动都要重扫整表"
+        );
+        let rows: Vec<String> = cache
+            .load_global_index()
+            .unwrap()
+            .into_iter()
+            .map(|e| e.path)
+            .collect();
+        assert_eq!(rows, vec![String::from(fixed)], "库里也只应留下正确行");
+        cleanup_cache(&dir);
+    }
+    /// 基准：分块载入的索引构建阶段 vs "整表读成 Vec 再一次性 upsert"（旧形状）。
+    ///
+    /// 关注点只有一个：分块消费不能把并行构建（perf.md 2.1：310 万条 0.66s）拖回
+    /// 逐条串行插入（2.27s）。峰值内存差异是结构性的（中间 Vec 每条 72B×capacity
+    /// 加一次并行哈希向量 vs 一块 10 万条的缓冲），不在这里测。
+    ///
+    /// 跑法：cargo test --lib -- --ignored --nocapture bench_chunked_load_build
+    /// （debug 下绝对值比 release 慢数倍，只看 A/B 的相对关系；机器上不要同时跑别的重活）
+    #[test]
+    #[ignore = "benchmark: 合成数据集，验证分块构建没有退化成串行插入"]
+    fn bench_chunked_load_build() {
+        use std::time::Instant;
+
+        const N: usize = 500_000;
+        let items: Vec<IndexEntry> = (0..N)
+            .map(|i| {
+                let path = format!(
+                    "C:/Users/me/AppData/Local/Vendor{:02}/Cache/{:06}/file_{:07}.bin",
+                    i % 40,
+                    i % 4096,
+                    i
+                );
+                IndexEntry::new(path, format!("file_{i:07}.bin").into(), i as i64, i % 7 == 0, 0)
+            })
+            .collect();
+        let avg_path = items.iter().map(|e| e.path.len()).sum::<usize>() / N;
+        eprintln!(
+            "[bench] {N} 条合成条目，平均 path {avg_path}B，size_of::<IndexEntry>()={}B",
+            std::mem::size_of::<IndexEntry>()
+        );
+
+        // A：旧形状 —— 整份 Vec 一次性 upsert（一次性建表，走并行分支）
+        let t = Instant::now();
+        let old_idx = empty_instance_for_test();
+        old_idx.upsert_batch_internal(items.clone());
+        let a = t.elapsed();
+        let cap_a = old_idx.entries.read().capacity();
+
+        // B：新形状 —— 按 LOAD_CHUNK_ITEMS 分块只追加 arena，收尾一次性建表 + 收缩
+        let t = Instant::now();
+        let new_idx = empty_instance_for_test();
+        for chunk in items.chunks(LOAD_CHUNK_ITEMS) {
+            new_idx.append_loaded_chunk(chunk.to_vec());
+        }
+        let cap_before = new_idx.entries.read().capacity();
+        assert!(new_idx.finish_loaded_stream(), "合成数据不应出现重复路径");
+        let slack = cap_before.saturating_sub(new_idx.entries_len());
+        new_idx.shrink_after_load();
+        let b = t.elapsed();
+        let cap_after = new_idx.entries.read().capacity();
+
+        assert_eq!(old_idx.entries_len(), new_idx.entries_len());
+        assert_eq!(old_idx.by_path.read().len(), new_idx.by_path.read().len());
+        assert_eq!(old_idx.name_index.read().len(), new_idx.name_index.read().len());
+        eprintln!(
+            "[bench] A 一次性整批 {a:?}（arena capacity {cap_a}）| B 分块 {}k/块 + 收尾建表 {b:?}",
+            LOAD_CHUNK_ITEMS / 1000
+        );
+        let per = std::mem::size_of::<IndexEntry>();
+        eprintln!(
+            "[bench] B arena capacity {cap_before} → {cap_after}（尾部冗余 {slack} 项 × {per}B = {:.1} MB，shrink 后归还）",
+            (slack * per) as f64 / 1048576.0
+        );
+    }
+    /// 载入收尾的退回分支：arena 里出现重复路径时（只可能来自历史脏路径被
+    /// `repair_entry_path` 归一化，或载入期间的并发 upsert）必须退回逐条插入，
+    /// 而不是留下"一个路径两个槽位"（那样 `by_path.len() != entries.len()`，
+    /// 之后的删除/改名会漏掉其中一条）。
+    #[test]
+    fn finish_loaded_stream_falls_back_on_duplicate_paths() {
+        let idx = empty_instance_for_test();
+        // 反斜杠路径会被 repair_entry_path 归一化成与第二条相同的路径
+        idx.append_loaded_chunk(vec![entry(r"C:\dup\x.txt", 10, false)]);
+        idx.append_loaded_chunk(vec![entry("C:/dup/x.txt", 20, false)]);
+        assert_eq!(idx.entries_len(), 2, "前置条件：arena 里此时有两条");
+
+        assert!(!idx.finish_loaded_stream(), "重复路径必须走退回分支");
+        assert_eq!(idx.entries_len(), 1, "退回后同一路径只保留一个槽位");
+        assert_eq!(idx.by_path.read().len(), 1, "by_path 不能多于 arena");
+        assert_eq!(
+            idx.name_index
+                .read()
+                .values()
+                .map(|bucket| bucket.len())
+                .sum::<usize>(),
+            1,
+            "分桶也不能留两条（否则前缀查询会返回两次）"
+        );
+        let hit = idx.search_with_filter("x.txt", 10);
+        assert_eq!(hit.len(), 1, "搜索结果不能有重复条目");
+        assert_eq!(hit[0].path, "C:/dup/x.txt");
+        assert_eq!(hit[0].size, 20, "同一路径以最后一次写入为准（与 upsert 语义一致）");
+        // 计数必须按 arena 重算，不能因为退回而叠加
+        assert_eq!(idx.file_count.load(Ordering::Relaxed), 1);
+        assert_eq!(idx.dir_count.load(Ordering::Relaxed), 0);
+
+        // 正常数据（无重复）必须走并行分支，且重复载入不会重复建表
+        let clean = empty_instance_for_test();
+        clean.append_loaded_chunk(vec![entry("C:/a.txt", 1, false), entry("C:/b.txt", 2, true)]);
+        assert!(clean.finish_loaded_stream(), "无重复时不该走退回分支");
+        assert_eq!(clean.entries_len(), 2);
+        assert_eq!(clean.by_path.read().len(), 2);
+    }
+    /// 真实索引上的端到端校验（手动跑）：流式载入的条数/顺序必须与整份载入逐条一致，
+    /// 并给出两条读路径的耗时与 arena 尾部冗余。
+    ///
+    /// 依赖本机 `~/.flashdir/cache_v2.db`（310 万行）。与 `bench_index_memory` 一样走
+    /// `DiskCache::instance()`：打开时的那点维护（清理过期目录缓存）与桌面端启动时完全一致。
+    ///
+    /// 跑法：cargo test --lib -- --ignored --nocapture bench_stream_load_matches_whole
+    #[test]
+    #[ignore = "benchmark: 依赖本机持久化索引（310 万行）"]
+    fn bench_stream_load_matches_whole() {
+        use std::time::Instant;
+
+        type Row = (String, i64, bool);
+        /// 序列指纹：路径 + size + is_dir 逐条滚动 FNV-1a，外加首末两条。
+        fn digest(iter: impl Iterator<Item = Row>) -> (u64, usize, Option<Row>, Option<Row>) {
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            let mut n = 0usize;
+            let mut first = None;
+            let mut last = None;
+            for row in iter {
+                for b in row.0.as_bytes() {
+                    h ^= *b as u64;
+                    h = h.wrapping_mul(0x100_0000_01b3);
+                }
+                h ^= row.1 as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+                h ^= row.2 as u64;
+                h = h.wrapping_mul(0x100_0000_01b3);
+                if first.is_none() {
+                    first = Some(row.clone());
+                }
+                last = Some(row);
+                n += 1;
+            }
+            (h, n, first, last)
+        }
+
+        let cache = crate::disk_cache::DiskCache::instance();
+
+        // A：旧形状 = 整表读成 Vec + 一次性 upsert（含中间 Vec 的峰值）
+        let t = Instant::now();
+        let t_read = Instant::now();
+        let whole = match cache.load_global_index() {
+            Ok(v) if !v.is_empty() => v,
+            _ => {
+                eprintln!("[bench] 无持久化索引，跳过");
+                return;
+            }
+        };
+        let read_time = t_read.elapsed();
+        let want = digest(whole.iter().map(|e| (e.path.clone(), e.size, e.is_dir)));
+        let old_idx = empty_instance_for_test();
+        old_idx.upsert_batch_internal(whole);
+        let whole_time = t.elapsed();
+        drop(old_idx);
+        eprintln!(
+            "[bench] A 整份（读 {read_time:?} + 建表）{} 条 {whole_time:?}",
+            want.1
+        );
+
+        // B：新形状 = 边读边建 arena + 收尾一次性建表
+        let t = Instant::now();
+        let idx = empty_instance_for_test();
+        idx.load_from_cache_chunked(&cache, LOAD_CHUNK_ITEMS);
+        let stream_time = t.elapsed();
+        let got = digest(
+            idx.entries
+                .read()
+                .iter()
+                .map(|e| (e.path.clone(), e.size, e.is_dir)),
+        );
+        eprintln!(
+            "[bench] 流式载入 {} 条 {stream_time:?}（{}k/块）",
+            got.1,
+            LOAD_CHUNK_ITEMS / 1000
+        );
+        assert_eq!(got.1, want.1, "条数必须与整份载入一致");
+        assert_eq!(got.0, want.0, "顺序/内容指纹必须一致");
+        assert_eq!(got.2, want.2, "首条不一致");
+        assert_eq!(got.3, want.3, "末条不一致");
+        assert!(matches!(idx.state(), IndexState::Ready(_)), "载入后状态必须是 Ready");
+        let (cap, len) = {
+            let entries = idx.entries.read();
+            (entries.capacity(), entries.len())
+        };
+        eprintln!(
+            "[bench] arena capacity {cap} / len {len}（尾部冗余 {:.1} MB，已 shrink）| by_path {} | 分桶 {} 个",
+            ((cap - len) * std::mem::size_of::<IndexEntry>()) as f64 / 1048576.0,
+            idx.by_path.read().len(),
+            idx.name_index.read().len()
+        );
+    }
+    /// 回归：未配对的目录改名不能当成"删除"静默吞掉。
+    ///
+    /// 旧实现把还挂着 OLD_NAME 的目录按前缀删除：子树在索引里消失，而随后的
+    /// repath_subtree 因为"旧目录已不在索引"直接返回 true，新目录连自己都不写入 ——
+    /// 整棵目录树凭空消失且界面上没有任何提示。
+    #[test]
+    fn unpaired_dir_rename_marks_stale_and_new_dir_still_gets_written() {
+        // 部分索引（meta.full_build == false，或该目录从未被扫进索引）：
+        // 旧目录本身不在索引里，正是 repath_subtree 的 known 检查为 false 的那条分支
+        let idx = empty_instance_for_test();
+        let mut sink = DeltaSink::default();
+        let mut report = UsnSyncReport::default();
+        let mut pending: HashMap<u64, String> = HashMap::new();
+        pending.insert(7, String::from("C:/old"));
+
+        idx.flush_pending_dir_renames('C', &mut pending, &mut sink, &mut report);
+
+        assert_eq!(
+            report.stale,
+            vec!['C'],
+            "未配对的目录改名必须把该盘标成 stale（否则子树静默消失）"
+        );
+        assert!(
+            sink.dir_prefixes.iter().any(|p| p == "C:/old"),
+            "失效的旧前缀仍要清理（它确实已经不存在了）"
+        );
+
+        // 之后到达的 NEW_NAME：旧目录已不在索引 → 必须返回 false，
+        // 让 apply_one_change 继续把新目录本身写进索引（旧实现返回 true，就此收工）
+        let handled = idx.repath_subtree('C', "C:/old", "C:/new", &mut sink, &mut report);
+        assert!(
+            !handled,
+            "没有子树可重挂时必须返回 false，引出新目录自身的 upsert"
+        );
+        if !handled {
+            idx.upsert(IndexEntry::new(
+                "C:/new".to_string(),
+                "new".into(),
+                0,
+                true,
+                0,
+            ));
+        }
+        assert!(
+            idx.search_with_filter("new", 10)
+                .iter()
+                .any(|e| e.path == "C:/new"),
+            "目录改名后新目录本身没有写进索引（子树静默消失的一部分）"
+        );
+    }
+
+    /// 对照：配对成功的目录改名仍走原来的重挂路径（整棵子树搬家）。
+    #[test]
+    fn paired_dir_rename_still_moves_subtree() {
+        let idx = empty_instance_for_test();
+        for (path, is_dir) in [
+            ("C:/old", true),
+            ("C:/old/a.txt", false),
+            ("C:/old/sub/b.txt", false),
+        ] {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            idx.upsert(IndexEntry::new(
+                path.to_string(),
+                name.to_lowercase().into(),
+                0,
+                is_dir,
+                0,
+            ));
+        }
+        let mut sink = DeltaSink::default();
+        let mut report = UsnSyncReport::default();
+
+        assert!(
+            idx.repath_subtree('C', "C:/old", "C:/new", &mut sink, &mut report),
+            "已知旧目录的重挂必须成功"
+        );
+        assert_eq!(report.repathed, 3, "目录 + 两个子条目都应重挂");
+        let hits = idx.search_with_filter("dir:c:/new", 10);
+        for path in ["C:/new", "C:/new/a.txt", "C:/new/sub/b.txt"] {
+            assert!(
+                hits.iter().any(|e| e.path == path),
+                "重挂后缺少条目: {path}（实际: {:?}）",
+                hits.iter().map(|e| e.path.clone()).collect::<Vec<_>>()
+            );
+        }
+        assert!(
+            idx.search_with_filter("old*", 10).is_empty(),
+            "重挂后旧前缀不该还有条目"
+        );
+        // 上面那条只查文件名桶（"old*" 匹配 name_lower 前缀）；这里补 path 级断言：
+        // 旧前缀本身与它的每一条子路径都必须从 arena 消失，否则 `dir:` 类查询仍会命中。
+        assert!(
+            idx.entries
+                .read()
+                .iter()
+                .all(|e| !is_same_or_child("C:/old", &e.path)),
+            "重挂后 arena 里还留着旧前缀下的条目: {:?}",
+            idx.entries
+                .read()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>()
+        );
+        // 重挂同时是"旧路径逐条删除 + 新路径逐条写入"（落库顺序由 flush 保证，
+        // 见 delta_sink_flush_applies_removals_before_upserts）。
+        assert_eq!(sink.removals.len(), 3, "旧路径必须逐条登记删除: {:?}", sink.removals);
+        assert_eq!(sink.upserts.len(), 3, "新路径必须逐条登记写入");
+        assert!(sink.removals.iter().all(|p| is_same_or_child("C:/old", p)));
+        assert!(sink.upserts.iter().all(|e| is_same_or_child("C:/new", &e.path)));
+    }
+
+    /// 回归：FILETIME 兜底 mtime 少了 1601→1970 的偏移（369 年），会被算成未来时间。
+    #[test]
+    fn filetime_fallback_mtime_uses_1601_to_1970_offset() {
+        // 1970-01-01T00:00:00Z 的 FILETIME
+        assert_eq!(filetime_to_unix_secs(116_444_736_000_000_000), 0);
+        // 2024-01-01T00:00:00Z = 1704067200；FILETIME = (1704067200 + 11644473600) * 1e7
+        assert_eq!(filetime_to_unix_secs(133_485_408_000_000_000), 1_704_067_200);
+    }
+
+    /// 回归：被跳过的 USN 记录必须可见。
+    ///
+    /// 旧实现把"路径解析失败"的变更也算进 applied，于是同步摘要显示"应用 N 条"，
+    /// 而实际有变更永久丢失且没有任何痕迹。
+    #[test]
+    fn skipped_usn_records_are_not_reported_as_up_to_date() {
+        let skipped = UsnSyncReport {
+            skipped: 2,
+            ..Default::default()
+        };
+        let text = skipped.summary();
+        assert!(
+            !text.contains("已是最新"),
+            "有跳过记录时不能说索引已是最新: {text}"
+        );
+        assert!(text.contains("跳过 2 条"), "摘要必须包含跳过条数: {text}");
+        assert!(
+            UsnSyncReport::default().summary().contains("已是最新"),
+            "什么都没发生时才允许报已是最新"
+        );
+    }
+
 
     /// `dir:` 查询的成本拆解：现有"全量窗口扫描" vs "逐条 8B 二元组位图预过滤"。
     ///

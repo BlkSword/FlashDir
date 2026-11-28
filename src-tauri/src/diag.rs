@@ -373,6 +373,92 @@ pub fn ensure_memory_available(need_mb: u64, what: &str) -> Result<u64, String> 
     }
 }
 
+// ─── 全局索引内存估算 ────────────────────────────────────────
+//
+// 索引常驻内存随条目数线性增长（310 万条 ≈ 750MB），用固定阈值（旧实现是 500MB）
+// 判定"够不够"两头都不对：低内存机器上直接拒载（全局搜索于是恒不可用），
+// 而 500MB 又根本挡不住真实规模的索引。这里把"单条多少钱"写成常量，按条目数估算。
+
+/// 单条索引条目的常驻占用估算（字节）。来源：docs/perf.md 2.3 在 3,104,860 条
+/// 真实索引上的实测（堆口径），换算成"每条约多少"：
+///
+/// | 组成 | 实测 | 每条约 |
+/// |---|---|---|
+/// | arena `size_of::<IndexEntry>()` | 224 MB | 72 B |
+/// | `path` 的 String（capacity，冗余 0%） | 350 MB | 113 B |
+/// | `name_lower`（内联 CompactString + 长名堆块） | 76 MB | 25 B |
+/// | `by_path`（u128 键的 FNV 哈希表） | 85 MB | 28 B |
+/// | `name_index`（char 到 Vec<u32> 的分桶） | 12 MB | 4 B |
+pub const INDEX_ARENA_BYTES_PER_ITEM: u64 = 72;
+pub const INDEX_PATH_BYTES_PER_ITEM: u64 = 113;
+pub const INDEX_NAME_LOWER_BYTES_PER_ITEM: u64 = 25;
+pub const INDEX_BY_PATH_BYTES_PER_ITEM: u64 = 28;
+pub const INDEX_NAME_INDEX_BYTES_PER_ITEM: u64 = 4;
+
+/// 单条合计 242 B（≈ 750MB / 310 万条，与 perf.md 的堆口径一致）。
+///
+/// 刻意**不含**分配器元数据（mimalloc 每块约 16B，实测另计 +150MB 量级）：
+/// 那部分随碎片与分配器实现浮动，用下面的安全系数覆盖更稳。
+pub const INDEX_BYTES_PER_ITEM: u64 = INDEX_ARENA_BYTES_PER_ITEM
+    + INDEX_PATH_BYTES_PER_ITEM
+    + INDEX_NAME_LOWER_BYTES_PER_ITEM
+    + INDEX_BY_PATH_BYTES_PER_ITEM
+    + INDEX_NAME_INDEX_BYTES_PER_ITEM;
+
+/// 峰值安全系数（百分比）。
+///
+/// 估算的是常驻，实际峰值还要额外容纳：载入/构建期间的块缓冲、容器倍增扩容留下的
+/// 尾部容量（载入后会收，见 `GlobalIndex::shrink_after_load`）、SQLite 行缓冲。
+/// 留 10% 覆盖这些一次性开销，同时不至于把"其实装得下"的机器判成内存不足。
+pub const INDEX_PEAK_PERCENT: u64 = 110;
+
+/// 首次构建索引时没有历史条目数可估，按这个条数当估算下限
+/// （100 万条 ≈ 240MB；本机实测 310 万条，家用机普遍在 100~400 万量级）。
+pub const INDEX_ESTIMATE_FLOOR_ITEMS: u64 = 1_000_000;
+
+const MB: u64 = 1024 * 1024;
+
+/// 按条目数估算索引占用（字节，含峰值系数）。
+pub fn estimate_index_bytes(item_count: u64) -> u64 {
+    item_count
+        .saturating_mul(INDEX_BYTES_PER_ITEM)
+        .saturating_mul(INDEX_PEAK_PERCENT)
+        / 100
+}
+
+/// 按条目数估算索引占用（MB，向上取整）。
+///
+/// 必须向上取整：反过来会把"1 条 ≈ 0MB"这类零头吃掉，而守卫要判的是"够不够"，
+/// 宁可多要 1MB。
+pub fn estimate_index_mb(item_count: u64) -> u64 {
+    estimate_index_bytes(item_count).div_ceil(MB)
+}
+
+/// 全局索引的内存守卫：按"条目数 × 单条估算 × 安全系数"判定，并在日志/错误里
+/// 给出**具体数字**（需要多少、当前多少），而不是一句"内存不足"。
+pub fn ensure_memory_for_index(item_count: u64, what: &str) -> Result<u64, String> {
+    let need_mb = estimate_index_mb(item_count);
+    match available_physical_mb() {
+        Some(avail) if avail < need_mb => {
+            let msg = format!(
+                "可用内存不足：{what}需要约 {need_mb} MB（{item_count} 条 × {INDEX_BYTES_PER_ITEM} B/条 × {INDEX_PEAK_PERCENT}%），当前可用 {avail} MB（差 {} MB）。请关闭部分程序后重试。",
+                need_mb - avail
+            );
+            log_line(&format!("[GUARD] {msg}"));
+            Err(msg)
+        }
+        Some(avail) => Ok(avail),
+        // 取不到内存水位（非 Windows / API 失败）时不拦，与旧行为一致
+        None => Ok(u64::MAX),
+    }
+}
+
+/// 构建索引前的守卫：调用方通常还不知道会扫出多少条，所以按"库里上一次的条目数"
+/// 估算，首次构建（库里没有索引）时退化到 `INDEX_ESTIMATE_FLOOR_ITEMS`。
+pub fn ensure_memory_for_index_build(known_count: usize, what: &str) -> Result<u64, String> {
+    ensure_memory_for_index((known_count as u64).max(INDEX_ESTIMATE_FLOOR_ITEMS), what)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -435,6 +521,65 @@ mod tests {
     fn memory_guard_rejects_impossible_requirement() {
         let err = ensure_memory_available(u64::MAX / 1024 / 1024, "自测").unwrap_err();
         assert!(err.contains("可用内存不足"), "实际: {err}");
+    }
+
+    /// 估算必须与实测口径对齐：310 万条（perf.md 的真实索引规模）落在 700~800MB，
+    /// 一条都不能离谱 —— 这个数字直接决定"低内存机器上全局搜索可不可用"。
+    #[test]
+    fn index_memory_estimate_matches_measured_baseline() {
+        assert_eq!(
+            INDEX_BYTES_PER_ITEM, 242,
+            "单条估算的组成改了就要同步更新 perf.md 的对照表"
+        );
+        let mb = estimate_index_mb(3_104_860);
+        assert!((700..=800).contains(&mb), "310 万条估算 {mb} MB，偏离 perf.md 的 686~750MB");
+        // 线性、单调、向上取整
+        assert_eq!(estimate_index_mb(0), 0);
+        assert_eq!(estimate_index_mb(1), 1, "零头必须向上取整，否则 1 条会被算成 0MB");
+        assert!(estimate_index_mb(1_000_000) < estimate_index_mb(2_000_000));
+        assert_eq!(
+            estimate_index_mb(1_000_000) * 2,
+            estimate_index_mb(2_000_000),
+            "估算对条目数必须线性"
+        );
+        // 极端值不许 panic（饱和运算）
+        assert!(estimate_index_mb(u64::MAX) > 0);
+    }
+
+    /// 守卫拒绝时必须给出**具体数字**：需要多少 MB、当前多少 MB、差多少。
+    #[test]
+    fn index_memory_guard_reports_concrete_numbers() {
+        // 1e12 条 ≈ 242TB，任何机器都不可能满足
+        let err = ensure_memory_for_index(1_000_000_000_000, "载入持久化索引").unwrap_err();
+        assert!(err.contains("1000000000000 条"), "错误里必须带条目数: {err}");
+        assert!(err.contains("242 B/条"), "错误里必须带单条估算: {err}");
+        assert!(err.contains("当前可用"), "错误里必须带当前可用内存: {err}");
+        assert!(err.contains("差 "), "错误里必须给出差多少: {err}");
+
+        // 首次构建没有历史条目数：必须按下限估算，"0 条 → 0MB 永远放行"是错的。
+        // 用"0 条 与 floor-1 条必须给出同一结论/同一条消息"来验证抬升确实发生
+        // （本机内存足够时两者都是 Ok，不够时是两条逐字相同的 Err）。
+        let zero = ensure_memory_for_index_build(0, "构建全盘索引");
+        let below = ensure_memory_for_index_build(
+            (INDEX_ESTIMATE_FLOOR_ITEMS - 1) as usize,
+            "构建全盘索引",
+        );
+        match (zero, below) {
+            (Err(a), Err(b)) => assert_eq!(a, b, "0 条与 floor-1 条必须按同一个下限估算"),
+            (Ok(a), Ok(b)) => assert_eq!(a, b),
+            _ => panic!("同一下限估算却给出了不同结论"),
+        }
+        assert!(
+            (240..=300).contains(&estimate_index_mb(INDEX_ESTIMATE_FLOOR_ITEMS)),
+            "首次构建的下限估算 {} MB 偏离 240~300MB",
+            estimate_index_mb(INDEX_ESTIMATE_FLOOR_ITEMS)
+        );
+        // 有历史条目数且高于下限时用它：90 亿条任何机器都装不下
+        let err = ensure_memory_for_index_build(9_000_000_000, "构建全盘索引").unwrap_err();
+        assert!(err.contains("9000000000 条"), "实际: {err}");
+
+        // 0 条（空索引）不拦：没有东西要载入
+        assert!(ensure_memory_for_index(0, "载入持久化索引").is_ok());
     }
 
     /// 内存守卫：0 阈值必须放行（水位低的机器不应被误拦）。
