@@ -2,6 +2,7 @@ use anyhow::Result;
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
@@ -177,16 +178,41 @@ fn decode_items_payload(payload: &[u8]) -> Option<Vec<Item>> {
     Some(items)
 }
 
-/// 组装 blob 文件内容：magic + version + path_len + path + bincode(items)
-fn encode_blob(path: &str, payload: &[u8]) -> Vec<u8> {
+/// blob 文件头：magic + version + path_len + path（不含 payload）。
+///
+/// 单独成函数是为了让生产写入路径"先写头，再把条目流式序列化进文件"：
+/// 旧实现先 bincode 出整份 payload、再把它拷进一份"整份文件"缓冲，
+/// 一份 308MB 的目录 blob 因此要吃 ~2×blob 的内存（见 write_blob_file_from_items）。
+fn blob_header(path: &str) -> Vec<u8> {
     let path_bytes = path.as_bytes();
-    let mut buf = Vec::with_capacity(7 + path_bytes.len() + payload.len());
+    let n = path_bytes.len().min(u16::MAX as usize);
+    let mut buf = Vec::with_capacity(7 + n);
     buf.extend_from_slice(BLOB_MAGIC);
     buf.push(BLOB_VERSION);
-    buf.extend_from_slice(&(path_bytes.len().min(u16::MAX as usize) as u16).to_le_bytes());
-    buf.extend_from_slice(&path_bytes[..path_bytes.len().min(u16::MAX as usize)]);
+    buf.extend_from_slice(&(n as u16).to_le_bytes());
+    buf.extend_from_slice(&path_bytes[..n]);
+    buf
+}
+
+/// 组装完整 blob 文件内容：头 + bincode(items)。
+///
+/// 生产写入走 `write_blob_stream`（边序列化边写，不建整份缓冲），这里只保留给
+/// "字节形态/头部校验"类测试当参照物。
+#[cfg(test)]
+fn encode_blob(path: &str, payload: &[u8]) -> Vec<u8> {
+    let mut buf = blob_header(path);
     buf.extend_from_slice(payload);
     buf
+}
+
+/// 把一份目录扫描结果按落盘形态写进 `w`：先写头，再让 bincode 直接写条目。
+///
+/// 关键点：**不再先建整份 payload Vec**。旧实现的 308MB blob 要同时持有一份
+/// payload 和一份"整份文件"缓冲，峰值≈2×blob；流式写只多出调用方的一个写缓冲。
+fn write_blob_stream<W: Write>(w: &mut W, path: &str, items: &[Item]) -> Result<()> {
+    w.write_all(&blob_header(path))?;
+    bincode::serialize_into(&mut *w, &ItemDiskSeq(items))?;
+    Ok(())
 }
 
 /// 校验文件头并取出 payload（路径不匹配/版本不符 → None，当作缓存未命中）
@@ -205,15 +231,37 @@ fn decode_blob<'a>(expected_path: &str, raw: &'a [u8]) -> Option<&'a [u8]> {
     Some(&raw[7 + path_len..])
 }
 
-/// 原子写 blob 文件（tmp + rename）
-fn write_blob_file(name: &str, data: &[u8]) -> Result<()> {
+/// 原子写 blob 文件（tmp + rename）；返回落盘字节数（= scan_meta.size 的口径）。
+///
+/// 写入是流式的（见 write_blob_stream），因此大小只能在写完之后从文件元数据取，
+/// 调用方据此做容量回收。
+fn write_blob_file_from_items(name: &str, path: &str, items: &[Item]) -> Result<u64> {
     let dir = blobs_dir().ok_or_else(|| anyhow::anyhow!("无法定位 blob 目录"))?;
     std::fs::create_dir_all(&dir)?;
-    let path = dir.join(name);
+    let target = dir.join(name);
     let tmp = dir.join(format!("{}.tmp", name));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, &path)?;
-    Ok(())
+    let written = (|| -> Result<u64> {
+        // 1MiB 写缓冲：bincode 按字段写，直接落到 File 会变成每条目数次系统调用；
+        // 缓冲只占 1MiB，与"整份文件缓冲"（≈ 一份 blob）不是一个量级。
+        let file = std::fs::File::create(&tmp)?;
+        let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        write_blob_stream(&mut w, path, items)?;
+        w.flush()?;
+        let file = w
+            .into_inner()
+            .map_err(|e| anyhow::anyhow!("写入 blob 失败: {}", e))?;
+        Ok(file.metadata()?.len())
+    })();
+    let len = match written {
+        Ok(len) => len,
+        Err(e) => {
+            // 失败不留半份 tmp（进程中断的残留由 cleanup_orphan_blobs 兜底）
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&tmp, &target)?;
+    Ok(len)
 }
 
 fn delete_blob_file(name: &str) {
@@ -222,9 +270,32 @@ fn delete_blob_file(name: &str) {
     }
 }
 
+/// "这份库有没有资格清理这个 blob 目录"——抽成纯函数以便直接测。
+///
+/// 判据是**同源**：库文件与 blob 目录必须是同一个父目录下的兄弟
+/// （默认 `~/.flashdir/cache_v2.db` ↔ `~/.flashdir/blobs`）。
+/// 临时库 / 库副本 / 任何 FLASHDIR_CACHE_DB 指向别处的场景都不满足，直接跳过清理。
+fn blob_cleanup_is_safe(cache_path: &std::path::Path, blobs: &std::path::Path) -> bool {
+    match (cache_path.parent(), blobs.parent()) {
+        (Some(a), Some(b)) => a == b && !a.as_os_str().is_empty(),
+        _ => false,
+    }
+}
+
 /// 清理孤儿 blob 文件（进程中断残留 / 行已被淘汰）
-fn cleanup_orphan_blobs(conn: &Connection) {
+///
+/// **必须传入本次实际打开的库路径**：`blobs_dir()` 是按 `get_cache_path()` 推导的，
+/// 而测试/基准/任何"指向别的库文件"的调用方（临时库、库副本）推导出来的仍然是
+/// **用户真实目录** `~/.flashdir/blobs`。此时拿这份临时库的 `scan_meta.blob_file`
+/// 去判孤儿，会把用户真实 blob 全部当孤儿删掉（实测发生过：64 盒测试跑完后
+/// `~/.flashdir/blobs` 被清空，代价是每个目录首次访问都要重扫一遍）。
+/// 因此只有"库文件所在目录 == blob 目录的父目录"时才允许清理，其余情况直接跳过。
+fn cleanup_orphan_blobs(conn: &Connection, cache_path: &std::path::Path) {
     let Some(dir) = blobs_dir() else { return };
+    // 同源校验：库与 blob 必须成对出现（默认 ~/.flashdir/cache_v2.db ↔ ~/.flashdir/blobs）
+    if !blob_cleanup_is_safe(cache_path, &dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
@@ -576,7 +647,10 @@ impl DiskCache {
     ///
     /// 测试/基准用它指向真实库的副本：`new()` 走 `get_cache_path()`（含
     /// `FLASHDIR_CACHE_DB` 覆盖），这里绕开全局单例，避免测试之间互相污染。
-    fn open(cache_path: PathBuf) -> Result<Self> {
+    ///
+    /// `pub(crate)` 是给跨模块测试用的（global_search 的写侧测试要验证
+    /// "DeltaSink 落库顺序"，不能碰用户真实的 `cache_v2.db`）。
+    pub(crate) fn open(cache_path: PathBuf) -> Result<Self> {
         if let Some(parent) = cache_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -631,7 +705,7 @@ impl DiskCache {
         let _ = conn.execute("DROP INDEX IF EXISTS idx_scan_items_scan_path", []);
         // 无 blob 文件的历史行视为未命中，清理掉
         let _ = conn.execute("DELETE FROM scan_meta WHERE blob_file IS NULL", []);
-        cleanup_orphan_blobs(&conn);
+        cleanup_orphan_blobs(&conn, &cache_path);
 
 
         // 旧版本整表 BLOB 缓存不再使用，直接删除以释放磁盘空间
@@ -686,9 +760,9 @@ impl DiskCache {
             ensure_global_index_tables(&conn)?;
         }
 
-        let current_size: i64 = conn
-            .query_row("SELECT COALESCE(SUM(size), 0) FROM scan_meta", [], |row| row.get(0))
-            .unwrap_or(0);
+        // 启动时的占用口径与运行期一致（含快照 BLOB，见 USED_BYTES_EXPR）
+        let used_sql = format!("SELECT {}", Self::USED_BYTES_EXPR);
+        let current_size: i64 = conn.query_row(&used_sql, [], |row| row.get(0)).unwrap_or(0);
 
         let cache = Self {
             conn: Mutex::new(Some(conn)),
@@ -896,16 +970,18 @@ impl DiskCache {
         dir_mtime: i64,
         verified_usn: i64,
     ) -> Result<()> {
-        // 落盘用紧凑形态（ItemDisk）：只写不可派生字段，见 ItemDisk 注释
-        let payload = bincode::serialize(&ItemDiskSeq(items))?;
+        // 落盘用紧凑形态（ItemDisk）：只写不可派生字段，见 ItemDisk 注释。
+        // 写之前先按当前占用回收一次：真实字节数要落盘后才知道（流式写），
+        // 但"已经超预算"这种情况可以提前腾出空间，避免在满盘上写大 blob。
+        self.maybe_cleanup(0, None, None)?;
+
         let file_name = blob_file_name(path);
-        let encoded = encode_blob(path, &payload);
-        let data_len = encoded.len() as u64;
+        // 先落文件再写元信息：文件写失败不会留下"指向不存在数据的新鲜缓存"。
+        let data_len = write_blob_file_from_items(&file_name, path, items)?;
 
-        self.maybe_cleanup(data_len as usize)?;
-
-        // 先落文件再写元信息：文件写失败不会留下"指向不存在数据的新鲜缓存"
-        write_blob_file(&file_name, &encoded)?;
+        // 再按"已占用 + 本次"回收：data_len 是真实落盘大小（与 scan_meta.size 同口径）。
+        // 放在插行之前，就不会把刚写的这一份当成 LRU 受害者。
+        self.maybe_cleanup(data_len as usize, None, Some(&file_name))?;
 
         let mut guard = self.conn.lock();
         let conn = guard.as_mut().ok_or_else(Self::disabled_err)?;
@@ -1057,22 +1133,38 @@ impl DiskCache {
         Ok(())
     }
 
-    /// 以数据库为准刷新内存中的缓存字节计数
+    /// 当前占用字节数的 SQL 口径：目录 blob 文件大小 + 快照 BLOB 大小。
+    ///
+    /// **快照也算容量**：snapshots.data 是库内 BLOB，旧实现只 SUM(scan_meta.size)，
+    /// 于是 500MB 预算与 LRU 对快照完全无效——一份 300MB 的快照写进来，预算读数纹丝
+    /// 不动，scan_meta 继续往后写，库可以无限增长。统计与淘汰必须用同一口径。
+    const USED_BYTES_EXPR: &'static str = "(SELECT COALESCE(SUM(size), 0) FROM scan_meta)
+         + (SELECT COALESCE(SUM(LENGTH(CAST(data AS BLOB))), 0) FROM snapshots)";
+
+    /// 以数据库为准刷新内存中的缓存字节计数（口径见 USED_BYTES_EXPR）
     fn refresh_size_counter(conn: &Connection, counter: &Mutex<u64>) {
-        if let Ok(total) = conn.query_row(
-            "SELECT COALESCE(SUM(size), 0) FROM scan_meta",
-            [],
-            |row| row.get::<_, i64>(0),
-        ) {
+        let sql = format!("SELECT {}", Self::USED_BYTES_EXPR);
+        if let Ok(total) = conn.query_row(&sql, [], |row| row.get::<_, i64>(0)) {
             *counter.lock() = total.max(0) as u64;
         }
     }
 
-    /// 容量控制：超限时按最久未访问顺序删除整份目录缓存。
+    /// 容量控制：超限时先按最久未访问删除整份目录缓存，再按时间从旧到新淘汰快照。
     ///
     /// 早期实现把"需要回收的 MB 数"当作行数 LIMIT 使用，且删除后不回退
     /// 内存计数，导致计数只增不减、之后每次写入都触发淘汰（缓存抖动）。
-    fn maybe_cleanup(&self, new_entry_size: usize) -> Result<()> {
+    ///
+    /// 淘汰顺序是"先目录缓存、后快照"：目录缓存是可重建的派生数据，快照是用户显式
+    /// 保存的历史，丢了再也算不出来。`keep_snapshot` 保护刚写入的那一份，
+    /// 否则 save_snapshot 会返回一个立刻就不存在的 id；`keep_blob` 保护"刚写好的
+    /// blob 文件"——同一 path 的旧行若正好是 LRU 受害者，删它的文件会把新写的删掉
+    /// （文件名是路径哈希，新旧同名）。
+    fn maybe_cleanup(
+        &self,
+        new_entry_size: usize,
+        keep_snapshot: Option<i64>,
+        keep_blob: Option<&str>,
+    ) -> Result<()> {
         let max_bytes = (self.max_size_mb as u64) * 1024 * 1024;
         let current = *self.current_bytes.lock();
         let projected = current.saturating_add(new_entry_size as u64);
@@ -1089,7 +1181,10 @@ impl DiskCache {
         };
 
         let tx = conn.transaction()?;
-        let victims = {
+        let mut remaining = projected;
+
+        // 1) 目录缓存：按 last_access 最久未访问整份淘汰
+        let victims: Vec<(String, Option<String>)> = {
             // README 语义"按最久未访问整份淘汰"：LRU 依据是 last_access，
             // 早期误用 created_at，而 created_at 又会被每次读取刷新 → 淘汰顺序失真
             let mut stmt = tx.prepare(
@@ -1104,7 +1199,6 @@ impl DiskCache {
             })?;
 
             let mut victims: Vec<(String, Option<String>)> = Vec::new();
-            let mut remaining = projected;
             for row in rows {
                 if remaining <= target {
                     break;
@@ -1119,9 +1213,47 @@ impl DiskCache {
             }
             victims
         };
+
+        // 2) 快照：目录缓存清空后仍超 target 才动快照，按 scan_time 从旧到新。
+        //    每 path 50 份 / 30 天 TTL 仍由 insert_snapshot 负责，这里只是总量兜底。
+        let snapshot_victims: Vec<i64> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, LENGTH(CAST(data AS BLOB)) FROM snapshots
+                 WHERE id IS NOT ?1 ORDER BY scan_time ASC, id ASC",
+            )?;
+            let rows = stmt.query_map(params![keep_snapshot], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+            })?;
+
+            let mut ids: Vec<i64> = Vec::new();
+            for row in rows {
+                if remaining <= target {
+                    break;
+                }
+                let (id, len) = row?;
+                remaining = remaining.saturating_sub(len.max(0) as u64);
+                ids.push(id);
+            }
+            for id in &ids {
+                tx.execute("DELETE FROM snapshots WHERE id = ?1", params![id])?;
+            }
+            ids
+        };
+        if !snapshot_victims.is_empty() {
+            eprintln!(
+                "[FlashDir] 磁盘缓存超预算，淘汰 {} 份快照（每 path 上限与 TTL 语义不变）",
+                snapshot_victims.len()
+            );
+        }
+
         tx.commit()?;
         for (_, blob) in victims {
             if let Some(name) = blob {
+                // 本次刚写好的 blob 文件不能删：同 path 的旧行与新行同名（路径哈希），
+                // 删掉它等于让紧随其后的 INSERT 指向一个不存在的文件。
+                if Some(name.as_str()) == keep_blob {
+                    continue;
+                }
                 delete_blob_file(&name);
             }
         }
@@ -1143,7 +1275,9 @@ impl DiskCache {
         for blob in blobs {
             delete_blob_file(&blob);
         }
-        *self.current_bytes.lock() = 0;
+        // 这里只清目录缓存，快照仍在库里（用户历史不该被"清缓存"删掉），
+        // 所以计数不能直接置 0，必须按同一口径重算。
+        Self::refresh_size_counter(conn, &self.current_bytes);
         Ok(())
     }
 
@@ -1160,12 +1294,11 @@ impl DiskCache {
             };
         };
 
+        // total_size 的口径必须与容量回收一致（含快照 BLOB）：
+        // 否则设置页/诊断显示"还不到上限"，实际写入却一直触发淘汰。
+        let used_sql = format!("SELECT COUNT(*), {} FROM scan_meta", Self::USED_BYTES_EXPR);
         let (entry_count, total_size): (i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(size), 0) FROM scan_meta",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+            .query_row(&used_sql, [], |row| Ok((row.get(0)?, row.get(1)?)))
             .unwrap_or((0, 0));
 
         // 最早写入的缓存条目时间（字段名与序列化保持不变，供前端/MCP 显示）
@@ -1206,40 +1339,50 @@ impl DiskCache {
         let data = bincode::serialize(items)?;
         let now = chrono::Utc::now().timestamp();
 
-        let guard = self.conn.lock();
-        let conn = guard.as_ref().ok_or_else(Self::disabled_err)?;
-        conn.execute(
-            "INSERT INTO snapshots (path, scan_time, data, total_size, total_size_formatted, item_count, file_count, dir_count)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                path,
-                now,
-                data,
-                total_size,
-                total_size_formatted,
-                items.len(),
-                file_count,
-                dir_count,
-            ],
-        )?;
+        let id = {
+            let guard = self.conn.lock();
+            let conn = guard.as_ref().ok_or_else(Self::disabled_err)?;
+            conn.execute(
+                "INSERT INTO snapshots (path, scan_time, data, total_size, total_size_formatted, item_count, file_count, dir_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    path,
+                    now,
+                    data,
+                    total_size,
+                    total_size_formatted,
+                    items.len(),
+                    file_count,
+                    dir_count,
+                ],
+            )?;
 
-        let id = conn.last_insert_rowid();
+            let id = conn.last_insert_rowid();
 
-        // 每个路径最多保留 50 个快照
-        conn.execute(
-            "DELETE FROM snapshots WHERE path = ?1 AND id NOT IN (
-                SELECT id FROM snapshots WHERE path = ?1 ORDER BY scan_time DESC LIMIT 50
-            )",
-            params![path],
-        )?;
+            // 每个路径最多保留 50 个快照
+            conn.execute(
+                "DELETE FROM snapshots WHERE path = ?1 AND id NOT IN (
+                    SELECT id FROM snapshots WHERE path = ?1 ORDER BY scan_time DESC LIMIT 50
+                )",
+                params![path],
+            )?;
 
-        // 30 天 TTL
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
-        conn.execute(
-            "DELETE FROM snapshots WHERE scan_time < ?1",
-            params![cutoff.timestamp()],
-        )?;
+            // 30 天 TTL
+            let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+            conn.execute(
+                "DELETE FROM snapshots WHERE scan_time < ?1",
+                params![cutoff.timestamp()],
+            )?;
 
+            // 刚写的快照要计入容量（见 USED_BYTES_EXPR），否则 BLOB 可以无限长
+            Self::refresh_size_counter(conn, &self.current_bytes);
+            id
+        };
+
+        // 锁外回收（maybe_cleanup 自己会拿 conn 锁，持锁调用会自死锁）。
+        // keep_snapshot = Some(id)：刚保存的这份不参与本次淘汰，否则调用方拿到的 id
+        // 立刻失效；若它自己就超预算，下一轮写入时再回收。
+        self.maybe_cleanup(0, Some(id), None)?;
         Ok(id)
     }
 
@@ -1313,6 +1456,8 @@ impl DiskCache {
         let guard = self.conn.lock();
         let conn = guard.as_ref().ok_or_else(Self::disabled_err)?;
         conn.execute("DELETE FROM snapshots WHERE id = ?1", params![id])?;
+        // 快照占容量：删掉后要把释放的字节数退回来（否则预算被"幽灵占用"）
+        Self::refresh_size_counter(conn, &self.current_bytes);
         Ok(())
     }
 
@@ -1470,6 +1615,20 @@ impl DiskCache {
         })
     }
 
+    /// `global_index` 的**精确行数**（给"按条目数估算内存"用）。
+    ///
+    /// 这是一次全表计数：310 万行实测约 0.5s（SQLite 走 path 的主键索引做 covering
+    /// scan，仍要扫约 400MB 索引页，见 `bench_load_global_index` 的 p5）。
+    /// 因此**不要**放进每次载入的热路径：健康机器上内存守卫用"已知最大索引"的估算值
+    /// 就能直接放行，只有可能不够时才来数一次（见 `GlobalIndex::load_memory_guard`）；
+    /// 构建索引前则无所谓（那是分钟级任务）。
+    pub fn global_index_count(&self) -> Result<usize> {
+        self.with_index(|conn| {
+            let n: i64 = conn.query_row("SELECT COUNT(*) FROM global_index", [], |row| row.get(0))?;
+            Ok(n.max(0) as usize)
+        })
+    }
+
     /// 加载全部全局索引条目（310 万行，载入成本实测拆解见 `bench_load_global_index`）。
     ///
     /// P0-3a' 的两处改动：
@@ -1507,13 +1666,12 @@ impl DiskCache {
         })
     }
 
-    /// 按块流式加载全局索引（供 owner 接线用，当前未被调用）。
+    /// 按块流式加载全局索引（`GlobalIndex::load_persisted` 的载入入口）。
     ///
-    /// 与 `load_global_index` 的差别：不构造整份 `Vec<IndexEntry>`（310 万条约 500MB 峰值），
-    /// 逐块交给调用方直接灌进内存索引，省掉一次大 Vec 的分配与增长搬运。
-    /// 注意：`load_persisted` 目前是"先取回整份 Vec 再 upsert"，要吃到这个收益需要
-    /// 把 global_search.rs 的载入改成块式消费（这属于跨文件接线，本文件不擅自改）。
-    #[allow(dead_code)]
+    /// 与 `load_global_index` 的差别：不构造整份 `Vec<IndexEntry>`（310 万条时那份中间
+    /// 缓冲的 arena 就有 224MB，再加并行构建时的哈希向量），逐块交给调用方直接灌进
+    /// 内存索引。行顺序与 `load_global_index` 完全一致（同一条 SELECT，见
+    /// `chunked_load_matches_whole_load_order` 的断言）：分页与 top-K 的确定性依赖它。
     pub fn for_each_global_index_chunk(
         &self,
         chunk_size: usize,
@@ -2690,8 +2848,11 @@ mod tests {
         assert_eq!(decode_blob("C:/x", &old), None, "旧版本 blob 必须判为未命中");
     }
 
-    /// P0-2：整条落盘链路（encode_blob → decode_blob → decode_items_payload）往返一致。
+    /// P0-2：整条落盘链路（write_blob_stream → decode_blob → decode_items_payload）往返一致。
     /// 这是"blob 文件名是路径哈希、头里带原始路径做冲突校验"这一层的端到端校验。
+    ///
+    /// 写侧故意走**生产**的流式写入（而不是测试里拼字节）：落盘形态若被改成
+    /// 边序列化边写而格式走样，这里立刻失败。
     #[test]
     fn blob_file_roundtrip_keeps_items_and_path_check() {
         let path = "C:/Users/me";
@@ -2715,8 +2876,13 @@ mod tests {
                 atime: 444,
             },
         ];
-        let payload = bincode::serialize(&ItemDiskSeq(&items)).unwrap();
-        let file = encode_blob(path, &payload);
+        let mut file: Vec<u8> = Vec::new();
+        write_blob_stream(&mut file, path, &items).unwrap();
+
+        // 流式写与"先 serialize 出 payload、再拼整份缓冲"必须逐字节一致：
+        // 否则升级后所有既有 blob 都会被判为未命中（版本没变，格式却变了）。
+        let legacy = encode_blob(path, &bincode::serialize(&ItemDiskSeq(&items)).unwrap());
+        assert_eq!(file, legacy, "流式写不得改变落盘字节形态");
 
         // 头里的路径与实际读取路径不一致 → 未命中（哈希冲突/串数据防护）
         assert_eq!(decode_blob("C:/Users/other", &file), None);
@@ -2731,6 +2897,256 @@ mod tests {
         assert_eq!(back[1].is_dir, items[1].is_dir);
         assert_eq!(back[1].name, items[1].name);
         assert!(back[0].size_formatted.is_empty(), "size_formatted 不落盘");
+    }
+
+
+    /// 流式分块载入必须与整份载入**逐条同序**。
+    ///
+    /// `GlobalIndex::load_persisted` 现在按块消费（`for_each_global_index_chunk`），
+    /// 而 entries 的顺序 == 磁盘返回顺序是分页与 top-K 确定性的前提：两条读路径的顺序
+    /// 与字段必须完全一致。老库（9 列）也要一起验 —— 分块 SELECT 只读 4 列，读路径不能
+    /// 因为"老库列集合自适应"而退化（自适应在写路径，见 `legacy_schema_writes_fill_old_columns`）。
+    #[test]
+    fn chunked_load_matches_whole_load_order() {
+        for legacy in [false, true] {
+            let db = temp_db_path(if legacy { "chunk-legacy" } else { "chunk-new" });
+            if legacy {
+                let conn = Connection::open(&db).unwrap();
+                create_legacy_global_index(&conn);
+            }
+            let cache = DiskCache::open(db.clone()).expect("打开测试库");
+            if !legacy {
+                // 插入顺序故意与字典序相反：这样"按 path 索引顺序返回"与"按插入顺序返回"
+                // 会得到不同的序列，顺序断言才有牙。
+                let rows: Vec<IndexEntry> = (0..37i64)
+                    .rev()
+                    .map(|i| {
+                        IndexEntry::new(
+                            format!("C:/chunk/{i:03}.bin"),
+                            format!("{i:03}.bin").into(),
+                            i,
+                            i % 5 == 0,
+                            i * 10,
+                        )
+                    })
+                    .collect();
+                cache.upsert_global_index_entries(&rows).unwrap();
+            }
+
+            let whole = cache.load_global_index().unwrap();
+            assert!(!whole.is_empty(), "前置条件：库里必须有行（legacy={legacy}）");
+            for chunk_size in [1usize, 2, 3, 7, 1000] {
+                let mut streamed: Vec<IndexEntry> = Vec::new();
+                let total = cache
+                    .for_each_global_index_chunk(chunk_size, |chunk| {
+                        streamed.extend(chunk);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(total, whole.len(), "块大小 {chunk_size}：条数不一致（legacy={legacy}）");
+                let got: Vec<(&str, i64, bool, i64, &str)> = streamed
+                    .iter()
+                    .map(|e| (e.path.as_str(), e.size, e.is_dir, e.mtime, e.name_lower.as_str()))
+                    .collect();
+                let want: Vec<(&str, i64, bool, i64, &str)> = whole
+                    .iter()
+                    .map(|e| (e.path.as_str(), e.size, e.is_dir, e.mtime, e.name_lower.as_str()))
+                    .collect();
+                assert_eq!(
+                    got, want,
+                    "块大小 {chunk_size}：顺序或字段与整份载入不一致（legacy={legacy}）"
+                );
+            }
+            drop(cache);
+            remove_db_files(&db);
+        }
+    }
+
+    // ─── 快照容量约束 ─────────────────────────────────────
+
+    /// 造 n 条体积可控的条目：bincode 落盘约 path_len + 33 字节/条。
+    /// 固定长度的 path 让"一份快照多大"在测试里可预期（见下面两个断言）。
+    fn synthetic_items(n: usize, dir: &str) -> Vec<Item> {
+        (0..n)
+            .map(|i| {
+                let path = format!("{dir}/{:48}/f{:05}.bin", "x", i);
+                Item {
+                    path: CompactString::from(path.as_str()),
+                    name: CompactString::from(format!("f{:05}.bin", i)),
+                    size: i as i64,
+                    size_formatted: CompactString::new(),
+                    is_dir: false,
+                    mtime: 1,
+                    atime: 2,
+                }
+            })
+            .collect()
+    }
+
+    /// 快照字节必须计入容量预算，超预算时按"旧→新"淘汰。
+    ///
+    /// 旧实现只 SUM(scan_meta.size)：快照 BLOB 完全在预算之外，500MB 预算与 LRU
+    /// 对快照无效 —— 本测试里两份快照合起来就超过 1MB 预算，旧实现会两份都留着。
+    /// 写侧同时要求"刚保存的这份不被本次淘汰"，否则 save_snapshot 返回的 id 立刻失效。
+    #[test]
+    fn snapshot_bytes_count_against_budget_and_get_evicted() {
+        let db = temp_db_path("snap-budget");
+        let mut cache = DiskCache::open(db.clone()).expect("打开测试库");
+        // 预算粒度是 MB，压到 1MB 才能让两份快照就超限
+        cache.max_size_mb = 1;
+        let budget = (cache.max_size_mb as u64) * 1024 * 1024;
+
+        let (dir_a, dir_b) = ("C:/snap/a", "C:/snap/b");
+        let items = synthetic_items(6000, dir_a);
+        let a = cache
+            .insert_snapshot(dir_a, &items, 0, "0 B", items.len(), 0)
+            .expect("写快照 A");
+        let size_a = cache.get_stats().total_size_bytes as u64;
+        assert!(size_a > 0, "快照字节必须计入 total_size（旧实现恒为 0）");
+        assert!(
+            size_a < budget,
+            "测试前提：单份快照要小于 1MB 预算，实际 {size_a}"
+        );
+        assert!(cache.get_snapshot(a).is_some(), "未超预算时快照必须保留");
+
+        let b = cache
+            .insert_snapshot(dir_b, &items, 0, "0 B", items.len(), 0)
+            .expect("写快照 B");
+        assert!(
+            size_a * 2 > budget,
+            "测试前提：两份快照必须超过 1MB 预算（单份 {size_a}）"
+        );
+
+        assert!(
+            cache.get_snapshot(a).is_none(),
+            "超预算必须淘汰最旧的快照 A（旧实现不做任何淘汰）"
+        );
+        assert!(
+            cache.get_snapshot(b).is_some(),
+            "刚写入的快照 B 不参与本次淘汰，否则 save_snapshot 返回的 id 立刻失效"
+        );
+        let after = cache.get_stats().total_size_bytes as u64;
+        assert!(after < budget, "淘汰后占用必须回到预算内: {after}");
+
+        // 删除也要把字节数退回来，否则预算被"幽灵占用"
+        cache.delete_snapshot(b).expect("删除快照 B");
+        assert_eq!(cache.get_stats().total_size_bytes, 0, "删除后占用必须归零");
+
+        drop(cache);
+        remove_db_files(&db);
+    }
+
+    /// 每 path 最多 50 份的既有语义不能被容量统计改坏。
+    /// 默认 500MB 预算下 55 份小快照远不触顶，这里只验证"每 path 50 份"仍在。
+    #[test]
+    fn snapshot_per_path_cap_stays_at_50() {
+        let db = temp_db_path("snap-cap");
+        let cache = DiskCache::open(db.clone()).expect("打开测试库");
+        let dir = "C:/snap/cap";
+        let items = synthetic_items(3, dir);
+        for _ in 0..55 {
+            cache
+                .insert_snapshot(dir, &items, 0, "0 B", 3, 0)
+                .expect("写快照");
+        }
+        // 直接数表里的行：list_snapshots 自带 LIMIT 50，只看它会掩盖"没删"的情况
+        let rows: i64 = {
+            let guard = cache.conn.lock();
+            guard
+                .as_ref()
+                .unwrap()
+                .query_row("SELECT COUNT(*) FROM snapshots", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(rows, 50, "每 path 必须仍只保留最近 50 份");
+        assert_eq!(cache.list_snapshots(dir).unwrap().len(), 50);
+        drop(cache);
+        remove_db_files(&db);
+    }
+
+
+    /// 快照写侧 + 差异语义（`compare_snapshots` 的数据来源）：
+    /// 写入两份快照 → 从库里读回 → `diff_engine::diff` 必须报出新增/删除/修改三类，
+    /// 且 net = 新增 − 删除 + 修改差值。
+    ///
+    /// 不走 IPC：命令层只做参数搬运，决定用户看到的数字的就是"写库 → 读回 → diff"。
+    /// 读回这一步是重点：diff 全靠 size/mtime，落盘/解码丢一个字段，界面上就会少报一类。
+    #[test]
+    fn snapshot_roundtrip_then_diff_reports_added_removed_modified() {
+        let db = temp_db_path("snap-diff");
+        let cache = DiskCache::open(db.clone()).expect("打开测试库");
+        let dir = "C:/snap/diff";
+        let item = |p: &str, size: i64, mtime: i64| Item {
+            path: CompactString::from(p),
+            name: CompactString::from(p.rsplit('/').next().unwrap_or(p)),
+            size,
+            size_formatted: CompactString::new(),
+            is_dir: false,
+            mtime,
+            atime: 0,
+        };
+
+        // 旧快照：keep 不变 / grow 变大 / gone 被删除
+        let old_items = vec![
+            item("C:/snap/diff/keep.bin", 100, 1_700_000_000),
+            item("C:/snap/diff/grow.bin", 100, 1_700_000_000),
+            item("C:/snap/diff/gone.bin", 50, 1_700_000_000),
+        ];
+        let old_total = 250i64;
+        let id_a = cache
+            .insert_snapshot(dir, &old_items, old_total, "250 B", 3, 0)
+            .expect("写快照 A");
+
+        let new_items = vec![
+            item("C:/snap/diff/keep.bin", 100, 1_700_000_000),
+            item("C:/snap/diff/grow.bin", 300, 1_700_000_000),
+            item("C:/snap/diff/new.bin", 40, 1_700_000_000),
+        ];
+        let id_b = cache
+            .insert_snapshot(dir, &new_items, 440, "440 B", 3, 0)
+            .expect("写快照 B");
+        assert_ne!(id_a, id_b);
+
+        let a = cache.get_snapshot(id_a).expect("读回快照 A");
+        let b = cache.get_snapshot(id_b).expect("读回快照 B");
+        assert_eq!(a.items.len(), 3);
+        assert_eq!(b.items.len(), 3);
+        assert_eq!(a.total_size, old_total, "总大小来自快照的列，不该是 0");
+        let grow = b
+            .items
+            .iter()
+            .find(|i| i.path == "C:/snap/diff/grow.bin")
+            .expect("grow 必须读回");
+        assert_eq!(
+            (grow.size, grow.mtime),
+            (300, 1_700_000_000),
+            "size/mtime 必须原样往返，否则 diff 永远看不到这类修改"
+        );
+
+        let d = crate::diff_engine::diff(&a.items, &b.items, a.total_size);
+        assert_eq!(d.added.len(), 1, "新增 1 个");
+        assert_eq!(d.added[0].path, "C:/snap/diff/new.bin");
+        assert_eq!(d.removed.len(), 1, "删除 1 个");
+        assert_eq!(d.removed[0].path, "C:/snap/diff/gone.bin");
+        assert_eq!(d.modified.len(), 1, "修改 1 个");
+        assert_eq!(d.modified[0].path, "C:/snap/diff/grow.bin");
+        assert_eq!((d.modified[0].old_size, d.modified[0].new_size), (100, 300));
+        assert_eq!(d.unchanged_count, 1, "keep 未变更");
+        assert_eq!(d.added_total_size, 40);
+        assert_eq!(d.removed_total_size, 50);
+        assert_eq!(d.modified_delta, 200);
+        assert_eq!(d.net_change, 40 - 50 + 200, "net = 新增 − 删除 + 修改差值");
+        assert_eq!(d.summary.total_changes, 3);
+        assert_eq!(d.summary.new_total_size, 440);
+        // growth 以旧快照的总大小（写库时记下的那列）为分母
+        assert!(
+            (d.summary.growth_percent - (190.0 / 250.0 * 100.0)).abs() < 1e-9,
+            "实际 {}",
+            d.summary.growth_percent
+        );
+
+        drop(cache);
+        remove_db_files(&db);
     }
 
     // ─── 基准 ─────────────────────────────────────────────
@@ -3674,5 +4090,32 @@ mod tests {
             t.elapsed(),
             loaded.as_ref().map(|(r, _)| r.items.len())
         );
+    }
+
+    /// 孤儿 blob 清理的准入判据：库与 blob 目录必须同源。
+    ///
+    /// 这条不变量是"测试跑完把用户真实 ~/.flashdir/blobs 清空"那起事故的唯一防线：
+    /// 用临时库构造 DiskCache 时，blobs_dir() 仍会解析到用户真实目录。
+    #[test]
+    fn blob_cleanup_only_runs_for_its_own_cache_dir() {
+        use std::path::Path;
+
+        // 默认布局：同父目录的兄弟
+        assert!(blob_cleanup_is_safe(
+            Path::new("C:/Users/me/.flashdir/cache_v2.db"),
+            Path::new("C:/Users/me/.flashdir/blobs")
+        ));
+        // 临时库在别处：绝不允许动真实 blobs
+        assert!(!blob_cleanup_is_safe(
+            Path::new("C:/Users/me/AppData/Local/Temp/tmp123/cache.db"),
+            Path::new("C:/Users/me/.flashdir/blobs")
+        ));
+        // 库副本与真实 blob 目录：同样不同源
+        assert!(!blob_cleanup_is_safe(
+            Path::new("C:/backup/cache_v2.db"),
+            Path::new("C:/Users/me/.flashdir/blobs")
+        ));
+        // 相对路径 / 无父目录：保守拒绝
+        assert!(!blob_cleanup_is_safe(Path::new("cache_v2.db"), Path::new("blobs")));
     }
 }

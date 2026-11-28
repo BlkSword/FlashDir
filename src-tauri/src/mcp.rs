@@ -36,7 +36,11 @@ const GUI_WAIT_TIMEOUT_MS: u64 = 25000;
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 /// 单个请求头上限（含 CRLF）：旧实现用 read_line 读整行，一个不含换行的
 /// 超长行会被无界膨胀成巨型 String。8 KiB 足够容纳任何正常头。
+/// 注意：上限是**读的时候就生效**（read_line_bounded），不是读完之后再比长度。
 const MAX_HEADER_LINE_BYTES: usize = 8 * 1024;
+/// 请求行上限（含 CRLF）：旧实现用 read_line 无界读，客户端只要发一个不含换行的
+/// 超长 URI 就能把端点进程的内存撑爆。8 KiB 远超任何正常请求行（token 只有 32 字符）。
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 /// 请求头数量上限：旧实现无上限，客户端可以逐行灌入无限多的头把
 /// headers Vec 撑爆。100 个足够覆盖 Host/UA/Accept/Authorization 等常规头。
 const MAX_HEADER_COUNT: usize = 100;
@@ -439,24 +443,66 @@ fn item_json(item: &crate::scan::Item) -> Value {
     })
 }
 
+/// 把一段同步阻塞逻辑挪到 tokio 的阻塞线程池。
+///
+/// 并发模型（配合 main.rs 里本机端点的多线程 runtime）：worker 只有 2-4 个，
+/// 而 call_tool 里的全索引扫描、SQLite 全表聚合、整盘哈希（rayon）、快照 BLOB
+/// 读写都是毫秒级到秒级的同步阻塞。直接在 worker 上 await 一个同步函数会把它钉死：
+/// 其余连接排队、SSE 心跳也发不出去。凡是"长阻塞且不自带 await"的调用都走这里。
+async fn run_blocking<F, T>(f: F) -> Result<T, String>
+where
+    F: FnOnce() -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("后台任务执行失败: {}", e))?
+}
+
+/// 读取一份快照的完整条目（BLOB 读 + bincode 解码，百万级条目可达数百毫秒）。
+/// 走阻塞池，理由见 run_blocking。
+async fn load_snapshot(id: i64) -> Result<crate::scan::ScanResult, String> {
+    run_blocking(move || {
+        crate::disk_cache::DiskCache::instance()
+            .get_snapshot(id)
+            .ok_or_else(|| format!("快照 {} 不存在", id))
+    })
+    .await
+}
+
+/// 列出某目录的快照元数据（只读 SQLite 聚合；同样走阻塞池，理由见 run_blocking）。
+async fn snapshots_for(path: &str) -> Result<Vec<crate::disk_cache::SnapshotInfo>, String> {
+    let p = path.to_string();
+    run_blocking(move || {
+        crate::disk_cache::DiskCache::instance()
+            .list_snapshots(&p)
+            .map_err(|e| format!("读取快照失败: {}", e))
+    })
+    .await
+}
+
 pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
     match name {
         "list_volumes" => {
-            let vols = crate::volumes::list_volumes();
-            let list: Vec<Value> = vols
-                .iter()
-                .map(|v| {
-                    json!({
-                        "letter": v.letter,
-                        "label": v.label,
-                        "fs": v.fs,
-                        "totalBytes": v.total_bytes,
-                        "freeBytes": v.free_bytes,
-                        "isNtfs": v.is_ntfs,
-                        "ready": v.ready,
+            // 卷信息要过 Win32（GetDiskFreeSpaceEx 等）：断开的网络盘可以卡上几秒，
+            // 因此即使是最"轻"的工具也放阻塞池，见 run_blocking。
+            let list: Vec<Value> = run_blocking(|| {
+                Ok(crate::volumes::list_volumes()
+                    .iter()
+                    .map(|v| {
+                        json!({
+                            "letter": v.letter,
+                            "label": v.label,
+                            "fs": v.fs,
+                            "totalBytes": v.total_bytes,
+                            "freeBytes": v.free_bytes,
+                            "isNtfs": v.is_ntfs,
+                            "ready": v.ready,
+                        })
                     })
-                })
-                .collect();
+                    .collect())
+            })
+            .await?;
             Ok(tool_text(
                 json!({
                     "summary": format!("共 {} 个卷", list.len()),
@@ -485,7 +531,13 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     .to_string(),
                 ));
             }
-            let (entries, total) = idx.search_with_filter_paged(&query, limit, offset);
+            // 全索引 top-K 扫描（310 万条）是纯 CPU + 长临界区：放阻塞池，
+            // 否则一次搜索就把 worker 占满，其余连接与 SSE 心跳都要等它。
+            let q = query.clone();
+            let (entries, total) = run_blocking(move || {
+                Ok(crate::global_search::instance().search_with_filter_paged(&q, limit, offset))
+            })
+            .await?;
             let truncated = total > offset + entries.len();
             let results: Vec<Value> = entries
                 .iter()
@@ -619,11 +671,14 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         }
 
         "cache_stats" => {
-            let stats = crate::disk_cache::DiskCache::instance().get_stats();
+            // get_stats 要对 scan_meta + snapshots 做聚合（含 LENGTH(BLOB)）：阻塞池
+            let stats = run_blocking(|| Ok(crate::disk_cache::DiskCache::instance().get_stats()))
+                .await?;
             Ok(tool_text(
                 json!({
                     "summary": format!(
-                        "磁盘缓存 {} 个目录 / {:.1} MB（上限 {} MB）",
+                        // total_size 现在含快照 BLOB 字节（与容量回收同口径），文案要说明
+                        "磁盘缓存 {} 个目录 / 共占 {:.1} MB（含快照，上限 {} MB）",
                         stats.entry_count, stats.total_size_mb, stats.max_size_mb
                     ),
                     "entryCount": stats.entry_count,
@@ -659,21 +714,25 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 }
                 crate::global_search::IndexState::NotLoaded => ("notLoaded", None),
             };
-            let cache = crate::disk_cache::DiskCache::instance().get_stats();
+            // 缓存聚合 + 卷枚举（Win32）都是阻塞调用：一次进阻塞池拿齐
             // fs::mft_scanner 是私有模块；管理员判断用公开入口
-            let is_admin = crate::fs::is_admin();
-            let volume_list: Vec<Value> = crate::volumes::list_volumes()
-                .iter()
-                .map(|v| {
-                    json!({
-                        "letter": v.letter,
-                        "fs": v.fs,
-                        "isNtfs": v.is_ntfs,
-                        "totalBytes": v.total_bytes,
-                        "freeBytes": v.free_bytes,
+            let (cache, volume_list, is_admin) = run_blocking(|| {
+                let cache = crate::disk_cache::DiskCache::instance().get_stats();
+                let volume_list: Vec<Value> = crate::volumes::list_volumes()
+                    .iter()
+                    .map(|v| {
+                        json!({
+                            "letter": v.letter,
+                            "fs": v.fs,
+                            "isNtfs": v.is_ntfs,
+                            "totalBytes": v.total_bytes,
+                            "freeBytes": v.free_bytes,
+                        })
                     })
-                })
-                .collect();
+                    .collect();
+                Ok((cache, volume_list, crate::fs::is_admin()))
+            })
+            .await?;
             Ok(tool_text(
                 json!({
                     "summary": format!(
@@ -705,13 +764,19 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .unwrap_or(100 * 1024 * 1024);
             let limit = arg_usize(args, "limit", 50).clamp(1, 1000);
             let (items, source, _) = items_for(&path, false).await?;
-            let mut hits: Vec<&crate::scan::Item> = items
-                .iter()
-                .filter(|i| !i.is_dir && i.size >= min_bytes as i64)
-                .collect();
-            hits.sort_unstable_by(|a, b| b.size.cmp(&a.size));
-            let total = hits.len();
-            let page: Vec<Value> = hits.iter().take(limit).map(|i| item_json(i)).collect();
+            // 过滤 + 排序在百万级条目上是纯 CPU：阻塞池里做，别占 worker
+            let items_for_sort = Arc::clone(&items);
+            let (total, page) = run_blocking(move || {
+                let mut hits: Vec<&crate::scan::Item> = items_for_sort
+                    .iter()
+                    .filter(|i| !i.is_dir && i.size >= min_bytes as i64)
+                    .collect();
+                hits.sort_unstable_by(|a, b| b.size.cmp(&a.size));
+                let total = hits.len();
+                let page: Vec<Value> = hits.iter().take(limit).map(|i| item_json(i)).collect();
+                Ok((total, page))
+            })
+            .await?;
             Ok(tool_text(
                 json!({
                     "summary": format!(
@@ -739,7 +804,16 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 .unwrap_or(1024 * 1024) as i64;
             let limit = arg_usize(args, "limit", 20).clamp(1, 200);
             let (items, source, _) = items_for(&path, false).await?;
-            let res = crate::duplicate_finder::find_duplicates(&items, min_bytes);
+            // 按大小分组后要对候选做**整盘内容哈希**（rayon + 磁盘读）：
+            // 这是最不能占 worker 的一段，必须进阻塞池。
+            let items_for_hash = Arc::clone(&items);
+            let res = run_blocking(move || {
+                Ok(crate::duplicate_finder::find_duplicates(
+                    items_for_hash.as_slice(),
+                    min_bytes,
+                ))
+            })
+            .await?;
             let groups: Vec<Value> = res
                 .groups
                 .iter()
@@ -795,7 +869,17 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let path = arg_str(args, "path").ok_or("缺少参数 path")?;
             let limit = arg_usize(args, "limit", 10).clamp(1, 50);
             let (items, source, total_size) = items_for(&path, false).await?;
-            let res = crate::dev_analyzer::analyze(&items, total_size, items.len());
+            // 分类是 rayon 全量扫描（百万级条目）：阻塞池
+            let item_count = items.len();
+            let items_for_scan = Arc::clone(&items);
+            let res = run_blocking(move || {
+                Ok(crate::dev_analyzer::analyze(
+                    items_for_scan.as_slice(),
+                    total_size,
+                    item_count,
+                ))
+            })
+            .await?;
             let cats: Vec<Value> = res
                 .categories
                 .iter()
@@ -841,9 +925,7 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
 
         "list_snapshots" => {
             let path = arg_str(args, "path").ok_or("缺少参数 path")?;
-            let list = crate::disk_cache::DiskCache::instance()
-                .list_snapshots(&path)
-                .map_err(|e| format!("读取快照失败: {}", e))?;
+            let list = snapshots_for(&path).await?;
             let snaps: Vec<Value> = list
                 .iter()
                 .map(|s| {
@@ -874,16 +956,24 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
             let (items, source, total_size) = items_for(&path, false).await?;
             let file_count = items.iter().filter(|i| !i.is_dir).count();
             let dir_count = items.len() - file_count;
-            let id = crate::disk_cache::DiskCache::instance()
-                .insert_snapshot(
-                    &path,
-                    &items,
-                    total_size,
-                    &crate::scan::format_size(total_size),
-                    file_count,
-                    dir_count,
-                )
-                .map_err(|e| format!("保存快照失败: {}", e))?;
+            // 快照要把整份条目 bincode 序列化后写 BLOB（百万级条目 = 数百 MB）：
+            // 放阻塞池，否则一次 save_snapshot 就把端点 worker 钉住。
+            let save_path = path.clone();
+            let save_items = Arc::clone(&items);
+            let total_formatted = crate::scan::format_size(total_size);
+            let id = run_blocking(move || {
+                crate::disk_cache::DiskCache::instance()
+                    .insert_snapshot(
+                        &save_path,
+                        save_items.as_slice(),
+                        total_size,
+                        &total_formatted,
+                        file_count,
+                        dir_count,
+                    )
+                    .map_err(|e| format!("保存快照失败: {}", e))
+            })
+            .await?;
             Ok(tool_text(
                 json!({
                     "summary": format!(
@@ -905,10 +995,7 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         "compare_snapshots" => {
             let path = arg_str(args, "path").ok_or("缺少参数 path")?;
             let limit = arg_usize(args, "limit", 20).clamp(1, 200);
-            let cache = crate::disk_cache::DiskCache::instance();
-            let list = cache
-                .list_snapshots(&path)
-                .map_err(|e| format!("读取快照失败: {}", e))?;
+            let list = snapshots_for(&path).await?;
             if list.is_empty() {
                 return Ok(tool_text(
                     json!({
@@ -938,7 +1025,7 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         .and_then(|v| v.as_i64())
                         .or_else(|| list.iter().map(|s| s.id).find(|id| *id != n))
                         .ok_or("需要两份不同的快照")?;
-                    let ni = cache.get_snapshot(n).ok_or_else(|| format!("快照 {} 不存在", n))?;
+                    let ni = load_snapshot(n).await?;
                     (o, format!("#{}", n), ni.items, ni.total_size)
                 } else {
                     if list.len() < 2 {
@@ -953,16 +1040,19 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     }
                     let newer = &list[0];
                     let older = &list[1];
-                    let ni = cache
-                        .get_snapshot(newer.id)
-                        .ok_or_else(|| format!("快照 {} 不存在", newer.id))?;
+                    let ni = load_snapshot(newer.id).await?;
                     (older.id, format!("#{}", newer.id), ni.items, ni.total_size)
                 };
 
-            let old = cache
-                .get_snapshot(old_id)
-                .ok_or_else(|| format!("快照 {} 不存在", old_id))?;
-            let d = crate::diff_engine::diff(&old.items, &new_items, old.total_size);
+            let old = load_snapshot(old_id).await?;
+            // 摘要里还要用旧快照的两个标量；values 本身随后被移进阻塞池做 diff
+            let old_formatted = old.total_size_formatted.clone();
+            let old_total = old.total_size;
+            // diff 是纯 CPU（百万级 HashMap 对比）：阻塞池
+            let d = run_blocking(move || {
+                Ok(crate::diff_engine::diff(&old.items, &new_items, old_total))
+            })
+            .await?;
 
             let keep = |items: Vec<Value>| items.into_iter().take(limit).collect::<Vec<_>>();
             let added = keep(
@@ -995,7 +1085,7 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                 json!({
                     "summary": format!(
                         "#{} → {}：{} → {}，净变化 {}（新增 {} / 删除 {} / 修改 {}）",
-                        old_id, new_label, old.total_size_formatted,
+                        old_id, new_label, old_formatted,
                         crate::scan::format_size(new_total),
                         crate::scan::format_size(d.net_change),
                         d.added.len(), d.removed.len(), d.modified.len()
@@ -1003,7 +1093,7 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                     "path": path,
                     "oldId": old_id,
                     "newLabel": new_label,
-                    "oldTotalSize": old.total_size,
+                    "oldTotalSize": old_total,
                     "newTotalSize": new_total,
                     "netChange": d.net_change,
                     "addedTotalSize": d.added_total_size,
@@ -1023,9 +1113,7 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
         "disk_usage_trend" => {
             let path = arg_str(args, "path").ok_or("缺少参数 path")?;
             let limit = arg_usize(args, "limit", 30).clamp(2, 200);
-            let list = crate::disk_cache::DiskCache::instance()
-                .list_snapshots(&path)
-                .map_err(|e| format!("读取快照失败: {}", e))?;
+            let list = snapshots_for(&path).await?;
             if list.is_empty() {
                 return Ok(tool_text(
                     json!({
@@ -1650,52 +1738,92 @@ async fn write_http(
     Ok(())
 }
 
+/// 读取一行（含行尾换行），但**累积不超过 limit 字节**。
+///
+/// 旧实现用 `read_line` / `read_until`：长度上限只能等"整行已经读进缓冲"之后再判，
+/// 对不含换行的超长行（客户端可以一直发 'a' 不换行）完全不构成内存保护。
+/// 这里改成 fill_buf/consume 手动分块：累积到 limit 就立刻放弃，缓冲最多 limit 字节。
+/// 返回 `(已读字节, 是否超限)`；超限由调用方回 4xx 并关连接（响应固定 Connection: close）。
+async fn read_line_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    r: &mut R,
+    limit: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    use tokio::io::AsyncBufReadExt;
+
+    let mut buf: Vec<u8> = Vec::with_capacity(128.min(limit));
+    loop {
+        let (take, newline, too_long);
+        {
+            // fill_buf 的切片借用着 r，必须在 consume 之前结束
+            let available = r.fill_buf().await?;
+            if available.is_empty() {
+                return Ok((buf, false)); // 对端关闭：把已读到的部分交回调用方
+            }
+            let (n, nl) = match available.iter().position(|b| *b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (available.len(), false),
+            };
+            if buf.len() + n > limit {
+                // 超限：这一块不再往 buf 里拷（连接马上关），只把它消费掉
+                (take, newline, too_long) = (available.len(), nl, true);
+            } else {
+                buf.extend_from_slice(&available[..n]);
+                (take, newline, too_long) = (n, nl, false);
+            }
+        }
+        r.consume(take);
+        if too_long {
+            return Ok((buf, true));
+        }
+        if newline {
+            return Ok((buf, false));
+        }
+    }
+}
+
 /// 处理一个 HTTP 连接（MCP Streamable HTTP 的最小合规子集）
 async fn handle_http_conn(stream: tokio::net::TcpStream, token: &str) -> Result<(), String> {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 
     let (read_half, mut write_half) = stream.into_split();
     let mut reader = BufReader::new(read_half);
 
-    let mut request_line = String::new();
-    if reader
-        .read_line(&mut request_line)
+    // 请求行也要有上限：旧实现 read_line 无界读，一个不换行的超长 URI 就能撑爆内存。
+    let (request_line_bytes, too_long) = read_line_bounded(&mut reader, MAX_REQUEST_LINE_BYTES)
         .await
-        .map_err(|e| e.to_string())?
-        == 0
-    {
+        .map_err(|e| e.to_string())?;
+    if request_line_bytes.is_empty() {
         return Err("client closed".into());
     }
+    if too_long {
+        write_http(&mut write_half, 400, "text/plain", "请求行过长").await?;
+        return Ok(());
+    }
+    let request_line = String::from_utf8_lossy(&request_line_bytes);
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_uppercase();
     let target = parts.next().unwrap_or("/").to_string();
 
     // 头：旧实现用 read_line 无界读整行、也不限制头的个数——
     // 一个不含换行的超长行会被膨胀成巨型 String，逐行灌入则把 headers 撑爆。
-    // 这里对"单行长度"与"头数量"分别设上限，超限回 431（Request Header
-    // Fields Too Large）并关闭连接（write_http 固定 Connection: close）。
+    // 现在"单行长度"在读的时候就由 read_line_bounded 卡住（超限立刻 431，不再把
+    // 整行读进内存），头数量同样设上限；响应固定 Connection: close。
     //
     // 注意：**令牌校验一律留到读完头之后**再做（见下方 bearer_ok / query_ok）。
     // reason：token 可能出现在任意一个头（Authorization）或 query 里，
     // 提前校验就必须提前读取/解析头部，反而会绕过这里对头长度与数量的防护；
     // 而且 OPTIONS/DELETE 也依赖同样的"先读完头再校验"顺序。
     let mut headers: Vec<(String, String)> = Vec::new();
-    let mut header_line = Vec::with_capacity(128);
     loop {
-        header_line.clear();
-        // read_until 会一直读到 '\n'；即便没有 '\n'，其内部按 BufReader 每次
-        // 最多读入一个 8KiB 块，因此临时缓冲最多膨胀到"块大小 + 已读字节"，
-        // 不会无限增长；长度上限在下面显式判定。
-        let n = reader
-            .read_until(b'\n', &mut header_line)
+        let (header_line, too_long) = read_line_bounded(&mut reader, MAX_HEADER_LINE_BYTES)
             .await
             .map_err(|e| e.to_string())?;
-        if n == 0 || header_line == b"\r\n" || header_line == b"\n" {
-            break; // 空行 = 头结束（或对端已关闭）
-        }
-        if header_line.len() > MAX_HEADER_LINE_BYTES {
+        if too_long {
             write_http(&mut write_half, 431, "text/plain", "请求头过长").await?;
             return Ok(());
+        }
+        if header_line.is_empty() || header_line == b"\r\n" || header_line == b"\n" {
+            break; // 空行 = 头结束（或对端已关闭）
         }
         if headers.len() >= MAX_HEADER_COUNT {
             write_http(&mut write_half, 431, "text/plain", "请求头数量过多").await?;
@@ -2298,6 +2426,48 @@ mod tests {
             .expect("list_directory 必须存在");
         assert_eq!(ld["inputSchema"]["properties"]["force"]["type"], "boolean");
         assert_eq!(ld["inputSchema"]["additionalProperties"], false);
+    }
+
+    /// 行读取上限必须在**读的过程中**生效：不含换行的超长行不能让缓冲无界增长。
+    /// 旧实现用 read_line / read_until，长度判定发生在整行读进内存之后，等于没有上限。
+    #[test]
+    fn bounded_line_reader_stops_at_limit() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("测试 runtime");
+        rt.block_on(async {
+            // 1) 正常行原样带回，且消费位置正确（下一行还能读）
+            let data = b"POST /mcp HTTP/1.1\r\nHost: x\r\n";
+            let mut r = tokio::io::BufReader::new(&data[..]);
+            let (line, over) = read_line_bounded(&mut r, MAX_REQUEST_LINE_BYTES).await.unwrap();
+            assert!(!over);
+            assert_eq!(line, b"POST /mcp HTTP/1.1\r\n".to_vec());
+            let (line2, over2) = read_line_bounded(&mut r, MAX_HEADER_LINE_BYTES).await.unwrap();
+            assert!(!over2);
+            assert_eq!(line2, b"Host: x\r\n".to_vec());
+
+            // 2) 超长且无换行：判超限，缓冲不得超过 limit（旧实现会一路读到 EOF）
+            let long = vec![b'a'; MAX_HEADER_LINE_BYTES * 3];
+            let mut r = tokio::io::BufReader::new(&long[..]);
+            let (buf, over) = read_line_bounded(&mut r, MAX_HEADER_LINE_BYTES).await.unwrap();
+            assert!(over, "不含换行的超长行必须判为超限");
+            assert!(buf.len() <= MAX_HEADER_LINE_BYTES, "缓冲被无界放大: {}", buf.len());
+
+            // 3) 恰好等于上限（含换行）是合法请求，不能提前拒绝
+            let mut exact = vec![b'b'; MAX_HEADER_LINE_BYTES - 1];
+            exact.push(b'\n');
+            let mut r = tokio::io::BufReader::new(&exact[..]);
+            let (buf, over) = read_line_bounded(&mut r, MAX_HEADER_LINE_BYTES).await.unwrap();
+            assert!(!over, "恰好等于上限的行不该被拒");
+            assert_eq!(buf.len(), MAX_HEADER_LINE_BYTES);
+
+            // 4) 对端提前关闭：交回已读部分，不当作超限
+            let mut r = tokio::io::BufReader::new(&b"short"[..]);
+            let (buf, over) = read_line_bounded(&mut r, MAX_HEADER_LINE_BYTES).await.unwrap();
+            assert!(!over);
+            assert_eq!(buf, b"short".to_vec());
+        });
     }
 
     /// HTTP 状态码文案：新增的 413 / 431 必须有对应 reason，
