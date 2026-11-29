@@ -20,7 +20,9 @@ mcp = []
 custom-protocol = ["tauri/custom-protocol"]
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+# image-png：托盘要一张专用的 32px 小图（窗口图标缩到托盘尺寸会糊），
+# 用 Image::from_bytes(include_bytes!) 直接嵌进二进制。
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-shell = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"

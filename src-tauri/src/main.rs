@@ -69,24 +69,114 @@ fn toggle_main_window(app: &tauri::AppHandle) {
     }
 }
 
+/// 需要界面参与的动作：把主窗叫出来，再把动作名丢给前端。
+///
+/// 托盘里不做"当前目录是什么 / 索引什么状态"这类判断 —— 那些状态的唯一来源是界面，
+/// 在这里复制一份只会两边不一致。前端收到后复用命令面板那套动作。
+fn tray_forward(app: &tauri::AppHandle, action: &str) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+    let _ = app.emit("tray-action", action);
+}
+
+/// 在资源管理器里打开路径；select 为真时定位到具体文件（不依赖文件关联）。
+fn reveal_in_explorer(path: &std::path::Path, select: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer.exe");
+        if select {
+            cmd.arg("/select,").arg(path);
+        } else {
+            cmd.arg(path);
+        }
+        // CREATE_NO_WINDOW：别给 explorer 闪一个控制台窗口
+        let _ = cmd.creation_flags(0x0800_0000).spawn();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (path, select);
+    }
+}
+
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
-    use tauri::menu::{Menu, MenuItem};
+    use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::TrayIconBuilder;
 
-    let show_item = MenuItem::with_id(app, "show", "显示/隐藏主窗口", true, None::<&str>)?;
-    let quit_item = MenuItem::with_id(app, "quit", "退出 FlashDir", true, None::<&str>)?;
+    let m = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
 
-    let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+    let show_item = m("show", "显示 / 隐藏主窗口")?;
+    let scan_item = m("scan", "扫描当前目录")?;
+    let refresh_item = m("refresh", "刷新（USN 快路径）")?;
+    let snapshot_item = m("snapshot", "保存当前目录快照")?;
+    let watch_item = m("watch", "开始 / 停止监听")?;
+    let sync_item = m("sync-index", "增量同步索引（USN）")?;
+    let rebuild_item = m("rebuild-index", "重建全局索引")?;
+    let dupes_item = m("dupes", "查重复文件")?;
+    let dev_item = m("dev", "开发缓存分析")?;
+    let data_item = m("data-dir", "打开数据目录")?;
+    let diaglog_item = m("diag-log", "打开诊断日志")?;
+    let diag_item = m("diagnostics", "运行诊断")?;
+    let mcp_item = m("mcp-config", "MCP：复制客户端配置")?;
+    let about_item = m("about", "关于 FlashDir")?;
+    let quit_item = m("quit", "退出 FlashDir")?;
+
+    // 分组：窗口 / 常用动作 / 索引与分析 / 工具与帮助 / 退出
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show_item,
+            &PredefinedMenuItem::separator(app)?,
+            &scan_item,
+            &refresh_item,
+            &snapshot_item,
+            &watch_item,
+            &PredefinedMenuItem::separator(app)?,
+            &sync_item,
+            &rebuild_item,
+            &dupes_item,
+            &dev_item,
+            &PredefinedMenuItem::separator(app)?,
+            &data_item,
+            &diaglog_item,
+            &diag_item,
+            &mcp_item,
+            &about_item,
+            &PredefinedMenuItem::separator(app)?,
+            &quit_item,
+        ],
+    )?;
+
+    // 托盘用专用 32px 小图：窗口图标（512/256）缩到托盘尺寸会糊
+    let tray_icon = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-32.png"))?;
 
     let tray = TrayIconBuilder::with_id("flashdir-tray")
-        .icon(app.default_window_icon().cloned().expect("default window icon"))
-        .tooltip("FlashDir")
+        .icon(tray_icon)
+        .tooltip("FlashDir · 磁盘可观测性")
         .menu(&menu)
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => toggle_main_window(app),
             "quit" => app.exit(0),
-            _ => {}
+            "data-dir" => {
+                // 诊断日志与缓存同在 ~/.flashdir，取它的父目录最省事且只有一处真相
+                let log = flashdir::diag::log_path();
+                if let Some(parent) = log.parent() {
+                    reveal_in_explorer(parent, false);
+                }
+            }
+            "diag-log" => {
+                let log = flashdir::diag::log_path();
+                if log.exists() {
+                    reveal_in_explorer(&log, true);
+                } else if let Some(parent) = log.parent() {
+                    reveal_in_explorer(parent, false);
+                }
+            }
+            other => tray_forward(app, other),
         })
         .build(app)?;
 

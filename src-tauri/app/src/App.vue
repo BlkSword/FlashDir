@@ -985,7 +985,16 @@ function onKeydown(e) {
 }
 
 /* ── 生命周期 ───────────────────────────────────────────── */
+/** 托盘菜单动作：托盘只负责"叫出窗口 + 说做什么"，具体执行复用命令面板那套，
+ *  这样"当前目录 / 索引状态"的判断只存在于界面一处。 */
+function onTrayAction(id) {
+  if (id === 'watch') { toggleWatch(); return }
+  const known = ['scan', 'refresh', 'snapshot', 'index', 'index-sync', 'dupes', 'dev', 'diagnostics', 'mcp-config', 'about']
+  if (known.includes(id)) runCommand(id)
+}
+
 let unlistenPhase = null
+let unlistenTray = null
 let mcpTimer = null
 async function loadHistory() {
   try { history.value = (await invoke('get_history_summary')) || [] } catch (e) { history.value = [] }
@@ -1029,6 +1038,11 @@ onMounted(async () => {
   } catch (e) {
     unlistenChanges = null // 非 Tauri 环境：监听开关点了会走 invoke 报错，界面不额外崩
   }
+  try {
+    unlistenTray = await listen('tray-action', (ev) => onTrayAction(String(ev.payload || '')))
+  } catch (e) {
+    unlistenTray = null
+  }
   refreshVolumes()
   loadHistory()
   loadMcpStatus()
@@ -1049,6 +1063,10 @@ onUnmounted(() => {
   if (unlistenChanges) {
     unlistenChanges()
     unlistenChanges = null
+  }
+  if (unlistenTray) {
+    unlistenTray()
+    unlistenTray = null
   }
   // 卸载后进程里可能还留着 watch daemon：显式收尾，别让监听泄漏到下一次启动
   if (watchOn.value) {
