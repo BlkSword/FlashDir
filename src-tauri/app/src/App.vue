@@ -1372,12 +1372,21 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
 
     <UiModal :open="aboutOpen" title="关于 FlashDir" width="560px" @close="aboutOpen = false">
       <div style="display:flex;gap:12px;align-items:flex-start">
-        <Icon name="drive" :size="28" style="color:var(--accent)" />
+        <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.6"
+             stroke-linecap="round" stroke-linejoin="round"
+             style="color:var(--accent);flex:0 0 auto" aria-label="FlashDir" role="img">
+          <path d="M13.32 8.15L10 8.15L8.4 6.35L3 6.35L3 19.35A2 2 0 0 0 5 21.35L19 21.35A2 2 0 0 0 21 19.35L21 12.55L19.82 11.37" />
+          <path d="M17.93 2.65L13.66 10.09L16.37 9.86L15.91 15.48L20.28 7.71L17.57 7.94Z" />
+        </svg>
         <div>
-          <div style="font-weight:600;margin-bottom:4px">FlashDir · 磁盘可观测性</div>
+          <div style="font-weight:600;margin-bottom:4px">FlashDir 3.5.4 · 磁盘可观测性</div>
           <p class="section-note" style="margin:0 0 8px">
-            MFT 直读扫描、USN 增量刷新、快照对比、重复文件检测、开发缓存分析与跨盘全局搜索。
-            扫描全程只读，不修改、不删除任何文件。
+            NTFS `$MFT` 直读扫描、USN 增量刷新、目录级历史（这段时间哪些文件夹变大 / 变小）、
+            实时变更监听（落到具体文件）、跨盘全局搜索、文件级快照对比、重复文件检测、
+            18 类开发缓存识别，以及给 AI 客户端用的 MCP 端点。
+          </p>
+          <p class="section-note" style="margin:0 0 8px">
+            扫描与索引全程只读，不修改、不删除任何文件；所有数据只存在本机 `~/.flashdir`，无遥测、无上传。
           </p>
           <div class="section-note">
             快捷键：<kbd>Ctrl</kbd>+<kbd>K</kbd> 命令与文件搜索 ·
