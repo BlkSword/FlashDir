@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 为什么：环=时间轴/观测，指针指进环上的缺口——缺口与斜切表达"快"；指针比环粗，16px 时才不会两边一样糊。 -->
+  <path d="M19.91 8.14A8.8 8.8 0 1 1 4.88 6.83"/>
+  <path stroke-width="2.2" d="M12.1 12.1L19.2 5"/>
+  <path d="M13.45 12A1.45 1.45 0 0 1 10.55 12M10.55 12A1.45 1.45 0 0 1 13.45 12"/>
+</svg>

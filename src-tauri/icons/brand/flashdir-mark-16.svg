@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="FlashDir">
+  <!-- 为什么：16 网格单独画：闪电加宽到 5.2 单位、留白 1.0，才能在 16px 保住锯齿；界面里 .brand 用的就是这个网格。 -->
+  <path d="M8.51 5.61L6.67 5.61L5.6 4.41L2 4.41L2 13.52A1.33 1.33 0 0 0 2.89 14.41L13.11 14.41A1.33 1.33 0 0 0 14 13.52L14 8.54L13.31 7.85"/>
+  <path d="M11.97 1.59L8.68 6.97L10.75 6.79L10.37 10.83L13.75 5.23L11.67 5.41Z"/>
+</svg>

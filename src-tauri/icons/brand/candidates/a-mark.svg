@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 为什么：盘片画成三条横带而不是椭圆——椭圆在 16px 会坍缩成一根线，横带能保住"层"的读数；
+         闪电竖向贯穿并留 1.5 单位的断口，表达"直读盘片"。 -->
+  <path d="M2.8 7.4H9.75"/>
+  <path d="M14.6 7.4H21.2"/>
+  <path d="M2.8 12H7.63"/>
+  <path d="M16.35 12H21.2"/>
+  <path d="M2.8 16.6H9.51"/>
+  <path d="M14.27 16.6H21.2"/>
+  <path d="M13.64 2.2L8.6 13.16L11.4 13.16L10.42 21.8L15.6 10.35L12.8 10.35Z"/>
+</svg>

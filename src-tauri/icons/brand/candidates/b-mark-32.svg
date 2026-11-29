@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32" fill="none" stroke="currentColor" stroke-width="2.13" stroke-linecap="round" stroke-linejoin="round">
+  <!-- 为什么：文件夹是这个名字（FlashDir）本身的语言；右上折角被闪电咬开，断口用 1.45 单位留白，
+         让闪电是"负空间"而不是贴上去的徽标。 -->
+  <path d="M17.83 10.87L13.33 10.87L11.2 8.47L4 8.47L4 24.91A2.67 2.67 0 0 0 7.56 28.47L24.44 28.47A2.67 2.67 0 0 0 28 24.91L28 16.73L26.38 15.12"/>
+  <path d="M23.91 3.53L18.21 13.45L21.83 13.15L21.21 20.64L27.04 10.28L23.43 10.59Z"/>
+</svg>

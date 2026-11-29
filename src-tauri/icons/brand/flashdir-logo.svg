@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 129 32" width="129" height="32" fill="none" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="FlashDir">
+  <!-- 为什么：mark 与字标都吃 currentColor，深底/浅底不用另存一套；
+       mark 的墨迹中心（不是外框中心）对齐大写字高中心，视觉上才不会"头重"；
+       字标用系统 UI 字体、700 字重（600 在 Chromium/Windows 上会掉到 Light 字面），
+       textLength 钉住宽度，换机器换字体时整块版面不散。 -->
+  <g stroke="currentColor" stroke-width="1.6">
+    <g transform="translate(0.6 4) scale(0.9167)"><path d="M13.32 8.15L10 8.15L8.4 6.35L3 6.35L3 19.35A2 2 0 0 0 5 21.35L19 21.35A2 2 0 0 0 21 19.35L21 12.55L19.82 11.37"/>
+      <path d="M17.93 2.65L13.66 10.09L16.37 9.86L15.91 15.48L20.28 7.71L17.57 7.94Z"/></g>
+  </g>
+  <text x="30.5" y="22.5" fill="currentColor" stroke="none" font-family="Segoe UI, Segoe UI Variable, Microsoft YaHei UI, system-ui, sans-serif" font-size="21.5" font-weight="700" textLength="96" lengthAdjust="spacing">FlashDir</text>
+</svg>
