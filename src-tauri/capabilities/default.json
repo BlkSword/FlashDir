@@ -6,6 +6,8 @@
     "core:default",
     "core:path:default",
     "core:event:default",
-    "dialog:allow-open"
+    "dialog:allow-open",
+    "core:window:allow-start-dragging",
+    "core:window:allow-internal-toggle-maximize"
   ]
 }
