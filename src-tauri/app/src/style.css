@@ -101,14 +101,80 @@ kbd {
   flex: 1 1 auto;
   min-height: 0;
   display: grid;
-  grid-template-columns: var(--tree-w, 236px) minmax(0, 1fr) var(--panel-w, 300px);
+  /* 四列：图标导航条固定 52px | 目录树 | 内容 | 右栏。
+     树与右栏仍靠 --tree-w / --panel-w 收成 0；rail 是常驻列，不跟着收。 */
+  grid-template-columns: 52px var(--tree-w, 236px) minmax(0, 1fr) var(--panel-w, 300px);
   background: var(--bg-2);
 }
 .fd-body.tree-collapsed { --tree-w: 0px; }
 .fd-body.panel-collapsed { --panel-w: 0px; }
+/* 目录树与右栏是 v-if：必须显式指定列，否则少了某一列时其余列会顺移
+   （收起树后主区域会滑进 0 宽的树列、右栏滑进 1fr 列）。 */
+.fd-body > .fd-rail { grid-column: 1; grid-row: 1; }
+.fd-body > .fd-col.tree { grid-column: 2; grid-row: 1; }
+.fd-body > .main-col { grid-column: 3; grid-row: 1; }
+.fd-body > .fd-col.panel { grid-column: 4; grid-row: 1; }
 .fd-col { min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .fd-col.tree { border-right: 1px solid var(--bd-0); background: var(--bg-1); }
 .fd-col.panel { border-left: 1px solid var(--bd-0); background: var(--bg-1); }
+
+/* ── 图标导航栏（rail） ─────────────────────────────────────
+   主视图切换与常驻开关从顶栏搬到这里。刻意保持"工具条"语感：
+   按钮铺满整条 52px（不做浮起的圆角卡片），选中只靠左侧 2px 竖条
+   + 选中底色，和周围的 1px 分隔线、3px 圆角是同一套克制风格。 */
+.fd-rail {
+  display: flex; flex-direction: column; align-items: stretch;
+  min-height: 0; overflow: hidden;
+  background: var(--bg-1); border-right: 1px solid var(--bd-0);
+  user-select: none;
+}
+/* 品牌位与顶栏第 1 行同高，视觉上和上方的字标连成一条左边缘 */
+.fd-rail .rail-brand {
+  flex: 0 0 auto; height: var(--top-h);
+  display: flex; align-items: center; justify-content: center;
+  color: var(--accent);
+}
+.fd-rail .rail-brand svg { width: 18px; height: 18px; }
+.fd-rail .rail-views,
+.fd-rail .rail-group { flex: 0 0 auto; display: flex; flex-direction: column; }
+.fd-rail .rail-btn {
+  position: relative; flex: 0 0 auto;
+  display: flex; align-items: center; justify-content: center;
+  width: 100%; height: 40px; padding: 0;
+  background: none; border: 0; color: var(--tx-2); cursor: pointer;
+}
+.fd-rail .rail-btn:hover { background: var(--bg-3); color: var(--tx-0); }
+.fd-rail .rail-btn:active { background: var(--bg-4); }
+.fd-rail .rail-btn svg { width: 18px; height: 18px; }
+.fd-rail .rail-btn[disabled] { opacity: .5; cursor: default; }
+/* 选中（主视图）：左侧 2px 竖条 + 选中底色 + 亮图标 */
+.fd-rail .rail-btn.on {
+  background: var(--sel); color: var(--tx-0);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+/* 开关型按钮（监听/目录树/右栏）只给"已开启"的底色，不与主视图的选中语义抢眼 */
+.fd-rail .rail-btn.pressed { background: var(--bg-3); color: var(--tx-0); }
+.fd-rail .rail-btn.pressed:hover { background: var(--bg-4); }
+.fd-rail .rail-sep { flex: 0 0 auto; height: 1px; margin: 6px 10px; background: var(--bd-0); }
+.fd-rail .rail-spacer { flex: 1 1 auto; min-height: 8px; }
+/* 监听态：绿点落在图标右下角（与工具栏原状态点同一套呼吸动画），
+   计数角标贴右上角，两者不会互相遮挡 */
+.fd-rail .rail-dot {
+  position: absolute; right: 12px; bottom: 8px;
+  width: 6px; height: 6px; border-radius: 50%;
+  background: var(--ok); animation: fd-pulse 1.8s ease-in-out infinite;
+}
+.fd-rail .rail-badge {
+  position: absolute; top: 4px; right: 4px;
+  min-width: 15px; height: 15px; padding: 0 3px;
+  border-radius: 8px; background: var(--warn); color: #17181a;
+  font: 10px/15px var(--font-mono); text-align: center;
+}
+/* 开/关监听的请求很短：spinner 绝对定位，否则图标会横移一下 */
+.fd-rail .rail-spin {
+  position: absolute; right: 10px; bottom: 7px;
+  width: 10px; height: 10px; border-width: 1.5px;
+}
 /* 中间列：文件表 / 增长 / 可回收三种主视图共用一层容器，
    监听提示条挂在最上面，切视图时它不需要跟着重挂。
    position:relative 是给"变更流水"浮层用的锚点：它盖在主区域之上，
@@ -139,9 +205,18 @@ kbd {
 
 /* 窄窗口响应式：先收右栏、再收目录树，保证文件表始终是最后被压缩的（云桌面/竖屏/分屏）。
    断点内收掉的列用 display:none 而非 0 宽：0 宽列里塞得下 300px 的子面板时会溢出到列表上。 */
+/* 1280 以下：左 rail + 右栏把内容区压到 600–680px，而文件表固定列的最小宽度是 680px，
+   "提示"列会被裁到屏幕外。这里按内容实际需要收窄非名称列（名称列仍占剩余宽度），
+   1228px 这类云桌面/分屏宽度下也能完整看到"可回收"标记。 */
+@media (max-width: 1280px) {
+  .table-wrap .thead,
+  .table-wrap .trow {
+    grid-template-columns: 22px minmax(150px, 1fr) 86px 104px 96px 84px 66px;
+  }
+}
 @media (max-width: 1100px) {
   .fd-body {
-    grid-template-columns: clamp(180px, 20vw, 236px) minmax(0, 1fr) clamp(240px, 24vw, 300px);
+    grid-template-columns: 52px clamp(180px, 20vw, 236px) minmax(0, 1fr) clamp(240px, 24vw, 300px);
   }
   /* 目录标题先保命：键盘提示和搜索框文案在窄窗口里让位 */
   .kbd-hint { display: none; }
@@ -150,33 +225,45 @@ kbd {
 }
 @media (max-width: 880px) {
   .fd-body {
-    grid-template-columns: clamp(168px, 26vw, 220px) minmax(0, 1fr);
+    grid-template-columns: 52px clamp(168px, 26vw, 220px) minmax(0, 1fr);
   }
   .fd-col.panel { display: none; }
-  /* 面板此时没有物理空间，留着开关只会让人以为按钮坏了 */
-  .titlebar .panel-btn { display: none; }
+  /* 右栏此时没有物理空间，留着 rail 上的开关只会让人以为按钮坏了 */
+  .fd-rail .rail-panel { display: none; }
   /* 第 2 行先砍次要操作（强制走 Ctrl+Shift+R、浏览走路径编辑），把宽度让给过滤框 */
   .toolbar .force-btn,
   .toolbar .browse-btn { display: none; }
   .statusbar .st.secondary { display: none; }
   /* 监听条只保留"有变更/条数/按钮"：说明性文字先让位，流水入口本身不隐藏 */
   .watch-strip .stream-btn .lbl { display: none; }
+  /* 内容区只剩约 608px，而文件表最小列宽 680px：名称列继续可伸缩，时间/提示几列收窄，
+     保证"提示"列（可回收标记）不被裁到屏幕外。选择器抬高一级：基础列宽定义在本文件更后面。 */
+  .table-wrap .thead,
+  .table-wrap .trow {
+    grid-template-columns: 20px minmax(140px, 1fr) 84px 104px 96px 84px 70px;
+  }
 }
 @media (max-width: 620px) {
-  .fd-body { grid-template-columns: minmax(0, 1fr); }
+  .fd-body { grid-template-columns: 52px minmax(0, 1fr); }
+  /* 树列没了，主区域上移一列（否则会落在隐式的第 3 列里溢出） */
+  .fd-body > .main-col { grid-column: 2; }
   .fd-col.tree { display: none; }
-  .titlebar .tree-btn { display: none; }
+  .fd-rail .rail-tree { display: none; }
   .toolbar .export-btn { display: none; }
   .pathbar .meta { display: none; }
-  /* 主视图分段必须活下来（它是唯一的视图入口）：省宽度从别处来——
-     全盘搜索收成图标、分段按钮收窄内边距。 */
+  /* 主视图入口已固定在 rail 上（不受这个断点影响）：省宽度从别处来——
+     全盘搜索收成图标、过滤框吃掉剩余宽度。 */
   .titlebar .cmd-trigger { flex: 0 0 auto; min-width: 0; padding: 0 6px; }
   .titlebar .cmd-trigger kbd { display: none; }
-  .titlebar .mainview-seg button { padding: 0 8px; }
   /* 过滤框是这一行唯一还能伸缩的东西：不收紧的话列表/热图分段会被挤出右边界 */
   .toolbar { gap: 4px; }
   .toolbar .filter-box { flex: 1 1 auto; min-width: 96px; }
   .toolbar .filter-box input { width: 100%; }
+  /* 520px 级宽度再收一档列宽：名称列可伸缩，其余按内容实际需要给足 */
+  .table-wrap .thead,
+  .table-wrap .trow {
+    grid-template-columns: 18px minmax(110px, 1fr) 78px 96px 80px 78px 64px;
+  }
 }
 
 /* ── 标题栏 ──────────────────────────────────────────────── */
@@ -188,7 +275,6 @@ kbd {
 /* 面包屑在第 1 行里当主标题用：可伸缩，但别把后面的全盘搜索挤没 */
 .titlebar .pathbar { flex: 0 1 460px; min-width: 160px; height: 26px; }
 .titlebar .brand { display: flex; align-items: center; gap: 6px; font-weight: 600; font-size: 12px; }
-.titlebar .brand svg { width: 15px; height: 15px; color: var(--accent); }
 .titlebar .drag { flex: 1; height: 100%; }
 .cmd-trigger {
   display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 9px; flex: 0 1 320px; min-width: 120px;
@@ -254,18 +340,6 @@ kbd {
 }
 .seg button:last-child { border-right: 0; }
 .seg button.on { background: var(--bg-4); color: var(--tx-0); }
-/* 主视图分段在第 1 行：比第 2 行的"列表/热图"高一层，用主色下划线而不是块状选中，
-   避免和第 2 行那个 seg 长得一模一样造成层级误读。 */
-.titlebar .mainview-seg { height: 24px; border-color: transparent; background: var(--bg-0); }
-.titlebar .mainview-seg button {
-  display: flex; align-items: center; padding: 0 11px;
-  background: transparent; border-right: 0; color: var(--tx-2);
-}
-.titlebar .mainview-seg button:hover { color: var(--tx-0); background: var(--bg-3); }
-.titlebar .mainview-seg button.on {
-  background: var(--bg-4); color: var(--tx-0);
-  box-shadow: inset 0 -2px 0 var(--accent);
-}
 
 /* ── 目录树 ──────────────────────────────────────────────── */
 .tree-head {

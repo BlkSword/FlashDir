@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
 import TitleBar from './components/TitleBar.vue'
+import IconRail from './components/IconRail.vue'
 import Toolbar from './components/Toolbar.vue'
 import DirTree from './components/DirTree.vue'
 import FileTable from './components/FileTable.vue'
@@ -46,7 +47,7 @@ const pageSize = ref(200)
 /** 文件视图内部的显示方式（list / map）：热图已降级到这里，不再与主视图平级 */
 const view = ref('list')
 /** 主视图：files = 文件表，growth = 增长，reclaim = 可回收。
- *  顶栏第 1 行的分段控制它；view 只描述"文件视图里怎么画"。 */
+ *  最左侧 IconRail 控制它（Ctrl+1/2/3）；view 只描述"文件视图里怎么画"。 */
 const mainView = ref('files')
 /** 右栏当前标签：检查 / 大文件 / 增长 / 重复 / 快照 / 开发 */
 const panelTab = ref('insp')
@@ -879,7 +880,7 @@ const commands = computed(() => [
   { id: 'view-growth', label: '主视图：增长', icon: 'up', keywords: 'view growth 增长' },
   { id: 'view-reclaim', label: '主视图：可回收', icon: 'tray', keywords: 'view reclaim 可回收 清理' },
   { id: 'map', label: '文件视图：切换列表 / 热图', icon: 'grid', keywords: 'treemap map 热图' },
-  { id: 'watch', label: '开启 / 关闭当前目录的实时监听', icon: 'refresh', keywords: 'watch monitor live 监听' },
+  { id: 'watch', label: '开启 / 关闭当前目录的实时监听', icon: 'clock', keywords: 'watch monitor live 监听' },
   { id: 'export', label: '导出当前页 CSV', icon: 'tray', keywords: 'export csv' },
   { id: 'theme', label: '切换主题（跟随系统 / 深色 / 浅色）', icon: 'sun', keywords: 'theme dark light' },
   { id: 'diagnostics', label: '运行诊断', icon: 'info', keywords: 'diagnostics debug' },
@@ -924,6 +925,8 @@ function runCommand(id) {
 
 /* ── 键盘 ───────────────────────────────────────────────── */
 const panelTabs = ['insp', 'big', 'growth', 'dupes', 'snapshot', 'dev']
+/** rail 上的三个主视图，顺序与 Ctrl+1/2/3 一致 */
+const MAIN_VIEW_KEYS = ['files', 'growth', 'reclaim']
 function onKeydown(e) {
   const mod = e.ctrlKey || e.metaKey
   const inInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName)
@@ -963,10 +966,21 @@ function onKeydown(e) {
   if (mod && (e.key === 'j' || e.key === 'J')) { e.preventDefault(); treeVisible.value = !treeVisible.value; return }
   // Ctrl+I 直取"检查"标签：旧习惯是按它看选中项详情，标签多了以后不该再靠翻
   if (mod && (e.key === 'i' || e.key === 'I')) { e.preventDefault(); panelVisible.value = true; panelTab.value = 'insp'; return }
-  if (mod && /^[1-6]$/.test(e.key)) {
+  // Ctrl+1/2/3 = 点 rail 上的三个主视图；右栏六个标签改挂 Ctrl+Shift+1..6
+  // （1..3 已归主视图；右栏标签另有 Ctrl+I 直达"检查"，不会因此失去入口）。
+  // Shift+数字在多数布局下 e.key 会变成 !@#，只按 key 匹配会漏，所以同时认 e.code。
+  const digit = e.key >= '1' && e.key <= '6'
+    ? Number(e.key)
+    : (/^Digit[1-6]$/.test(e.code) ? Number(e.code.slice(5)) : 0)
+  if (mod && digit) {
     e.preventDefault()
-    panelVisible.value = true
-    panelTab.value = panelTabs[Number(e.key) - 1]
+    if (e.shiftKey) {
+      panelVisible.value = true
+      panelTab.value = panelTabs[digit - 1]
+    } else if (digit <= MAIN_VIEW_KEYS.length) {
+      mainView.value = MAIN_VIEW_KEYS[digit - 1]
+    }
+    return
   }
 }
 
@@ -1084,6 +1098,10 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
     <symbol id="i-min" viewBox="0 0 16 16"><path d="M3 8h10"/></symbol>
     <symbol id="i-max" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9"/></symbol>
     <symbol id="i-grip" viewBox="0 0 16 16"><path d="M3 6h10M3 10h10"/></symbol>
+    <!-- 增长：折线上升 + 箭头。旧的"向上箭头"读起来像"上传/展开"，和"增长视图"不是一回事。 -->
+    <symbol id="i-trend" viewBox="0 0 16 16"><path d="M2 12.2l3.6-3.9 2.5 2.2L14 4.4"/><path d="M10.4 4.4H14v3.6"/></symbol>
+    <!-- 可回收：循环箭头。旧的"下载箭头"读起来像"导出"，语义也不对。 -->
+    <symbol id="i-recycle" viewBox="0 0 16 16"><path d="M3.2 9.5a4.9 4.9 0 0 1 8.3-4.1"/><path d="M12.8 6.5a4.9 4.9 0 0 1-8.3 4.1"/><path d="M11.6 2.9v3.6H8"/><path d="M4.4 13.1V9.5H8"/></symbol>
   </svg>
 
   <div class="fd-app">
@@ -1091,17 +1109,10 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       :path="currentPath"
       :total-items="totalItems"
       :theme="themeMode"
-      :tree-visible="treeVisible"
-      :panel-visible="panelVisible"
       @navigate="navigate"
       @scan="scanPath($event)"
       @command="paletteOpen = true"
       @cycle-theme="cycleTheme"
-      @toggle-tree="treeVisible = !treeVisible"
-      @toggle-panel="panelVisible = !panelVisible"
-      @settings="openSettings"
-      :main-view="mainView"
-      @update:main-view="mainView = $event"
     />
 
     <Toolbar
@@ -1111,9 +1122,6 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       :hits="totalItems"
       :view="view"
       :main-view="mainView"
-      :watching="watchOn"
-      :watch-busy="watchBusy"
-      :watch-pending="watchPending"
       :can-back="navIndex > 0"
       :can-forward="navIndex < navStack.length - 1"
       :can-up="!!currentPath && getParentPath(currentPath) !== currentPath"
@@ -1128,7 +1136,6 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       @up="goUp"
       @back="goBack"
       @forward="goForward"
-      @toggle-watch="toggleWatch"
     />
 
     <div v-if="loading && (scanPhase.message || scanPhase.phase)" class="scan-strip">
@@ -1141,6 +1148,21 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
     </div>
 
     <div class="fd-body" :class="{ 'tree-collapsed': !treeVisible, 'panel-collapsed': !panelVisible }">
+      <IconRail
+        :main-view="mainView"
+        :watching="watchOn"
+        :watch-busy="watchBusy"
+        :watch-pending="watchPending"
+        :tree-visible="treeVisible"
+        :panel-visible="panelVisible"
+        @update:main-view="mainView = $event"
+        @command="paletteOpen = true"
+        @toggle-watch="toggleWatch"
+        @toggle-tree="treeVisible = !treeVisible"
+        @toggle-panel="panelVisible = !panelVisible"
+        @settings="openSettings"
+      />
+
       <DirTree
         v-if="treeVisible"
         :root-path="currentPath"
@@ -1345,7 +1367,7 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
             <kbd>F5</kbd> 增量刷新 ·
             <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> 强制全量 ·
             <kbd>Ctrl</kbd>+<kbd>B</kbd> 右栏 · <kbd>Ctrl</kbd>+<kbd>J</kbd> 目录树 · <kbd>Ctrl</kbd>+<kbd>I</kbd> 检查 ·
-            <kbd>Ctrl</kbd>+<kbd>1..6</kbd> 右栏标签
+            <kbd>Ctrl</kbd>+<kbd>1..3</kbd> 主视图 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1..6</kbd> 右栏标签
           </div>
         </div>
       </div>

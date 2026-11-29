@@ -56,7 +56,7 @@ const maxBig = computed(() => bigList.value.reduce((m, i) => Math.max(m, i.size)
         role="tab"
         :aria-selected="tab === t.key"
         :class="{ on: tab === t.key }"
-        :title="t.hint + `（Ctrl+${i + 1}）`"
+        :title="t.hint + `（Ctrl+Shift+${i + 1}）`"
         @click="emit('update:tab', t.key)"
       >
         <Icon :name="t.icon" :size="12" /><span>{{ t.label }}</span>
