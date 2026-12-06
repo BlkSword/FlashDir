@@ -1,0 +1,129 @@
+/* ==========================================================================
+   FlashDir · design tokens  —  "Instrument" (v4 design proposal)
+   --------------------------------------------------------------------------
+   Rules encoded here:
+   1. Surfaces are separated by luminance steps, not by borders.
+   2. Three text levels only. --tx-2 is never used on --bg-4.
+   3. Accent = selection / primary action / "live". Never a data magnitude.
+   4. Coral = grew (bad for a disk). Green = shrank. Amber = reclaimable.
+      Violet = developer caches. Teal = informational.
+   5. Magnitude uses one heat ramp (cool -> hot); each step carries its own ink
+      so labels on a heat fill always pass WCAG AA (4.5:1).
+   All colour pairs were solved with an OKLCH contrast solver and re-checked
+   by the DOM audit (see docs/design/README.md).
+   ========================================================================== */
+
+:root {
+  /* type */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
+
+  /* 7-step type scale (was 6 sizes crammed into 9-12px) */
+  --fs-micro: 11px;   /* labels, badges, axis ticks */
+  --fs-sm: 12px;      /* secondary text, table headers */
+  --fs-base: 13px;    /* body, table cells */
+  --fs-md: 15px;      /* emphasis, card titles */
+  --fs-lg: 20px;      /* stat values */
+  --fs-xl: 28px;      /* inspector hero */
+  --fs-hero: 40px;    /* view hero number */
+
+  /* 4px spacing grid */
+  --s-1: 4px; --s-2: 8px; --s-3: 12px; --s-4: 16px; --s-5: 20px; --s-6: 24px;
+
+  /* radii */
+  --r-1: 4px; --r-2: 6px; --r-3: 8px; --r-4: 12px; --r-pill: 999px;
+
+  /* metrics */
+  --cmd-h: 44px;
+  --status-h: 28px;
+  --rail-w: 60px;
+  --tree-w: 232px;
+  --panel-w: 312px;
+  --row-h: 30px;
+  --head-h: 34px;
+  --ctl-h: 28px;
+
+  /* motion */
+  --ease: cubic-bezier(.2, .8, .2, 1);
+  --dur: 140ms;
+}
+
+/* ── dark: "obsidian" ─────────────────────────────────────────────────── */
+[data-theme="dark"] {
+  --bg-0: #0b0c0f;   /* rail, side panels */
+  --bg-1: #121417;   /* canvas */
+  --bg-2: #1a1c20;   /* raised: cards, controls, hover */
+  --bg-3: #23252a;   /* pressed, tracks, active */
+  --bg-4: #2e3036;   /* strong: scrollbars, dividers */
+  --line: color-mix(in oklab, #2e3036 70%, transparent);
+  --line-strong: #2e3036;
+
+  --tx-0: #eff0f3;
+  --tx-1: #c1c4c9;
+  --tx-2: #92959d;
+
+  --accent: #d3fb58;
+  --accent-ink: #0e1107;
+  --accent-text: #d3fb58;
+  --accent-soft: color-mix(in oklab, #d3fb58 13%, transparent);
+  --accent-line: color-mix(in oklab, #d3fb58 42%, transparent);
+
+  --up: #f75d59;
+  --down: #4ed589;
+  --warn: #f0b135;
+  --info: #59d4cd;
+  --dev: #b298f9;
+  --up-soft: color-mix(in oklab, #f75d59 15%, transparent);
+  --down-soft: color-mix(in oklab, #4ed589 15%, transparent);
+  --warn-soft: color-mix(in oklab, #f0b135 15%, transparent);
+  --dev-soft: color-mix(in oklab, #b298f9 16%, transparent);
+
+  --heat-1: #39346a; --heat-1-ink: #eff0f3;
+  --heat-2: #6c44a4; --heat-2-ink: #eff0f3;
+  --heat-3: #ab2f80; --heat-3-ink: #eff0f3;
+  --heat-4: #f66d67; --heat-4-ink: #0b0c0f;
+  --heat-5: #fcb442; --heat-5-ink: #0b0c0f;
+
+  --shadow-pop: 0 0 0 1px rgba(255, 255, 255, .04), 0 16px 40px rgba(0, 0, 0, .6);
+  color-scheme: dark;
+}
+
+/* ── light: "paper" ───────────────────────────────────────────────────── */
+[data-theme="light"] {
+  --bg-0: #f5f6f8;
+  --bg-1: #ffffff;
+  --bg-2: #eceef0;
+  --bg-3: #e3e4e8;
+  --bg-4: #d7d9dd;
+  --line: color-mix(in oklab, #d7d9dd 90%, transparent);
+  --line-strong: #d7d9dd;
+
+  --tx-0: #14161b;
+  --tx-1: #444850;
+  --tx-2: #595e68;
+
+  --accent: #c9f14c;
+  --accent-ink: #0e1107;
+  --accent-text: #576c01;
+  --accent-soft: color-mix(in oklab, #c9f14c 26%, transparent);
+  --accent-line: color-mix(in oklab, #c9f14c 55%, transparent);
+
+  --up: #cc2827;
+  --down: #027b45;
+  --warn: #945d01;
+  --info: #047772;
+  --dev: #703dc6;
+  --up-soft: color-mix(in oklab, #cc2827 12%, transparent);
+  --down-soft: color-mix(in oklab, #027b45 12%, transparent);
+  --warn-soft: color-mix(in oklab, #945d01 14%, transparent);
+  --dev-soft: color-mix(in oklab, #703dc6 12%, transparent);
+
+  --heat-1: #d3d2f6; --heat-1-ink: #14161b;
+  --heat-2: #bfaaef; --heat-2-ink: #14161b;
+  --heat-3: #d15aa3; --heat-3-ink: #14161b;
+  --heat-4: #c83b32; --heat-4-ink: #f5f6f8;
+  --heat-5: #8f4802; --heat-5-ink: #f5f6f8;
+
+  --shadow-pop: 0 0 0 1px rgba(16, 24, 40, .06), 0 16px 40px rgba(16, 24, 40, .16);
+  color-scheme: light;
+}

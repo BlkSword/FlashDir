@@ -1,8 +1,11 @@
 <script setup>
 import { computed } from 'vue'
 import Icon from './Icon.vue'
-import { formatSize, formatSizeCompact } from '../utils/format.js'
+import { formatSize } from '../utils/format.js'
 
+// 状态栏 28px，从 9 段收敛成 3 组：
+//   引擎（MFT / USN / 来源 / 耗时）│ 索引 · MCP │ 选中 · 总计
+// 组内用 12px 间距分隔，不再每条都画一条竖线。
 const props = defineProps({
   path: { type: String, default: '' },
   totalItems: { type: Number, default: 0 },
@@ -12,35 +15,19 @@ const props = defineProps({
   scanTime: { type: Number, default: 0 },
   cacheSource: { type: String, default: '' },
   mftAvailable: { type: Boolean, default: false },
-  /** 已提权（MFT 能力），用于"还没扫描过"时不要显示成"目录遍历" */
   isAdmin: { type: Boolean, default: false },
-  /** 是否已扫描过（有结果来源可判断）；false 时 MFT 指示按"能力"而非"上次结果"显示 */
   hasScanned: { type: Boolean, default: false },
   indexCount: { type: Number, default: 0 },
-  /**
-   * 索引正在构建/载入。
-   * 必须与"未建立"区分开：构建期间 `indexCount` 仍是 0，旧实现只按 count 判断，
-   * 于是整个构建过程在状态栏里都显示成"未建立"，用户只能看到"未建立 / N 项"两态。
-   */
   indexBusy: { type: Boolean, default: false },
-  /** 构建中的简短文案（由 App 依据进度事件 + 已用时长生成，例如"扫描中 · 12s"） */
   indexBusyLabel: { type: String, default: '' },
   indexPartial: { type: Boolean, default: false },
   usnVerified: { type: Boolean, default: false },
   filter: { type: String, default: '' },
   selected: { type: Object, default: null },
-  /** MCP 状态：null = 未启用/不可用 */
   mcp: { type: Object, default: null },
 })
 const emit = defineEmits(['restart-admin', 'index-action', 'diagnostics', 'mcp-config'])
 
-/**
- * MFT 指示有三态，不能只看"上次扫描结果"：
- * - 已扫描且走 MFT → 「MFT 直读」
- * - **尚未扫描**但已提权 → 「MFT 就绪」（旧实现此时 mftAvailable=false，会一直显示
- *   「目录遍历」，让管理员以为提权没生效）
- * - 其余（未提权 / 该卷不可用） → 「目录遍历」
- */
 const mftReady = computed(() => props.mftAvailable || (!props.hasScanned && props.isAdmin))
 const mftLabel = computed(() => {
   if (props.mftAvailable) return 'MFT 直读'
@@ -64,67 +51,68 @@ const cacheLabel = computed(() => ({
 }[props.cacheSource] || '—'))
 
 const indexLabel = computed(() => {
-  // 构建中 indexCount 还是 0：不做这一层区分就会显示成"未建立"
   if (props.indexBusy) return props.indexBusyLabel || '构建中…'
   if (!props.indexCount) return '未建立'
-  return `${props.indexCount.toLocaleString()} 项`
+  return props.indexCount.toLocaleString() + ' 项'
+})
+const elapsed = computed(() => {
+  if (!props.scanTime) return ''
+  return props.scanTime < 1 ? Math.round(props.scanTime * 1000) + ' ms' : props.scanTime.toFixed(2) + ' s'
 })
 </script>
 
 <template>
-  <div class="statusbar">
+  <footer class="statusbar">
     <span class="st" :title="mftTitle">
-      <span class="dot" :class="mftReady ? '' : 'warn'" />
+      <span class="dot" :class="mftReady ? 'ok' : 'warn'" />
       {{ mftLabel }}
     </span>
-    <span class="st click" :title="usnVerified ? '该目录的已校验 USN 已生效，刷新走增量快路径' : '尚无已校验 USN，刷新依赖 mtime 判断'" @click="emit('diagnostics')">
-      <span class="dot" :class="usnVerified ? '' : 'idle'" />
+    <span class="st click" :title="usnVerified ? '该目录的已校验 USN 已生效，刷新走增量快路径' : '尚无已校验 USN，刷新依赖 mtime 判断'"
+      @click="emit('diagnostics')">
+      <span class="dot" :class="usnVerified ? 'ok' : 'idle'" />
       {{ usnVerified ? 'USN 已校验' : 'USN 未校验' }}
     </span>
-    <span class="st secondary" :title="'本次结果来源'">
-      缓存 <b>{{ cacheLabel }}</b>
-      <template v-if="scanTime"> · {{ scanTime < 1 ? Math.round(scanTime * 1000) + 'ms' : scanTime.toFixed(2) + 's' }}</template>
+    <span class="st" title="本次结果来源与耗时">
+      来源 <b>{{ cacheLabel }}</b><template v-if="elapsed"> · {{ elapsed }}</template>
     </span>
-    <span
-      v-if="mcp"
-      class="st click secondary"
+
+    <span class="st-div" />
+
+    <span class="st click" :title="indexBusy
+      ? '全局索引正在构建：' + (indexBusyLabel || '进行中') + '。构建期间搜索仍可用，结果为已索引部分'
+      : '全局索引：' + indexLabel + '（点击重建 / 刷新）'" @click="emit('index-action')">
+      <span v-if="indexBusy" class="dot live" />
+      {{ indexBusy ? '' : '索引' }} <b>{{ indexLabel }}</b>
+      <span v-if="indexPartial && !indexBusy" class="badge warn">部分</span>
+    </span>
+
+    <span v-if="mcp" class="st click"
       :title="mcp.connected
         ? 'AI 客户端已通过 MCP 连接' + (mcp.client ? '（' + mcp.client + '）' : '') + '，点击查看配置'
         : 'MCP 未连接（点击复制配置到 Claude Desktop / Cursor）'"
-      @click="emit('mcp-config')"
-    >
+      @click="emit('mcp-config')">
       <Icon name="dev" :size="12" />
       MCP
-      <b v-if="mcp.connected" style="color:var(--ok)">已连接</b>
+      <b v-if="mcp.connected" class="down">已连接</b>
       <b v-else>未连接</b>
       <template v-if="mcp.connected && mcp.lastTool"> · {{ mcp.lastTool }}</template>
       <template v-else-if="mcp.calls"> · {{ mcp.calls }} 次</template>
     </span>
-    <span
-      class="st click"
-      :title="indexBusy
-        ? '全局索引正在构建：' + (indexBusyLabel || '进行中') + '。构建期间搜索仍可用，结果为已索引部分；完成后自动转为增量跟随'
-        : '全局索引：' + indexLabel + '（点击重建/刷新）'"
-      @click="emit('index-action')"
-    >
-      <span v-if="indexBusy" class="dot busy" />
-      <Icon v-else name="search" :size="12" />
-      索引 <b>{{ indexLabel }}</b>
-      <span v-if="indexPartial && !indexBusy" class="badge warn">部分</span>
-    </span>
+
     <span v-if="!isAdmin" class="st click" title="以管理员重启可获得 MFT 直读与 USN 增量" @click="emit('restart-admin')">
       <Icon name="shield" :size="12" />
       以管理员重启
     </span>
+
     <span class="spacer" />
+
     <span v-if="selected" class="st optional">
-      选中 <b>{{ selected.name }}</b> · {{ formatSizeCompact(selected.size) }}
+      选中 <b>{{ selected.name }}</b> · {{ formatSize(selected.size) }}
     </span>
-    <span class="st grow">
-      {{ totalItems.toLocaleString() }} 项 · {{ formatSize(totalSize) }}
+    <span v-if="selected" class="st-div" />
+    <span class="st" :title="path">
+      <b>{{ totalItems.toLocaleString() }}</b> 项 · <b>{{ formatSize(totalSize) }}</b>
       <template v-if="dirCount"> · {{ fileCount.toLocaleString() }} 文件 / {{ dirCount.toLocaleString() }} 目录</template>
     </span>
-    <span v-if="filter" class="st optional">过滤 <b>{{ filter }}</b></span>
-    <span class="st" :title="path"><Icon name="folder" :size="12" />{{ (path || '').split('/').filter(Boolean).pop() || '—' }}</span>
-  </div>
+  </footer>
 </template>

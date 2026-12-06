@@ -88,27 +88,27 @@ function doNavigate(c) {
 <template>
   <div v-if="open" class="cs" role="dialog" aria-label="监听变更流水">
     <div class="cs-head">
-      <Icon name="diff" :size="13" />
+      <Icon name="diff" :size="14" />
       <b>变更流水</b>
-      <span class="section-note cs-dir" :title="dir">{{ dir || '未监听目录' }}</span>
-      <span class="section-note cs-sum">
+      <span class="cs-dir mono" :title="dir">{{ dir || '未监听目录' }}</span>
+      <span class="cs-sum">
         新增 {{ counts.added }} · 删除 {{ counts.removed }} · 修改 {{ counts.modified }} · 移动 {{ counts.moved }}
       </span>
-      <span class="spacer" />
+      <span class="sp"></span>
       <div class="seg cs-seg">
         <button v-for="f in FILTERS" :key="f.id" :class="{ on: filter === f.id }" @click="filter = f.id">{{ f.label }}</button>
       </div>
-      <button class="btn ghost cs-btn" title="清空流水（不影响监听）" @click="emit('clear')">清空</button>
-      <button class="btn ghost cs-btn" title="收起流水（Esc）" @click="emit('close')"><Icon name="x" :size="12" />收起</button>
+      <button class="btn ghost sm" title="清空流水（不影响监听）" @click="emit('clear')">清空</button>
+      <button class="btn ghost sm" title="收起流水（Esc）" @click="emit('close')"><Icon name="x" :size="12" />收起</button>
     </div>
 
     <div class="cs-body">
-      <div v-if="!changes.length" class="cs-empty">
+      <div v-if="!changes.length" class="empty" style="min-height:180px">
         <Icon name="diff" :size="22" />
-        <div class="t">还没有收到变更事件</div>
-        <div class="section-note">监听开着时，新增 / 删除 / 修改 / 移动会实时追加到这里（最多 {{ max }} 条，最新在最上面）。</div>
+        <span class="t">还没有收到变更事件</span>
+        <span class="hint">监听开着时，新增 / 删除 / 修改 / 移动会实时追加到这里（最多 {{ max }} 条，最新在最上面）。</span>
       </div>
-      <div v-else-if="!rows.length" class="section-note cs-empty-note">这个类型下暂无事件。</div>
+      <div v-else-if="!rows.length" class="section-note" style="padding:14px 16px">这个类型下暂无事件。</div>
       <div v-for="(c, i) in rows" :key="i + '|' + c.kind + '|' + c.path" class="cs-row">
         <span class="t mono">{{ timeLabel(c.at) }}</span>
         <span class="badge" :class="meta(c).cls">{{ meta(c).label }}</span>
@@ -119,90 +119,72 @@ function doNavigate(c) {
         </div>
         <div v-else class="p" :title="c.path" @click="doNavigate(c)">{{ rel(c.path) }}</div>
         <span class="acts">
-          <button class="btn ghost cs-act" title="打开位置" @click.stop="doOpen(c)"><Icon name="folder-open" :size="12" /></button>
-          <button class="btn ghost cs-act" title="复制路径" @click.stop="doCopy(c)"><Icon name="copy" :size="12" /></button>
+          <button class="ibtn sm" title="打开位置" @click.stop="doOpen(c)"><Icon name="folder-open" :size="13" /></button>
+          <button class="ibtn sm" title="复制路径" @click.stop="doCopy(c)"><Icon name="copy" :size="13" /></button>
         </span>
       </div>
     </div>
 
     <div class="cs-foot">
       <span>点路径跳到所在目录 · 打开位置在资源管理器中显示</span>
-      <span class="spacer" />
+      <span class="sp"></span>
       <span>共 {{ changes.length }} 条（上限 {{ max }}）· 刷新 / 关闭监听 / 切换目录会清空</span>
     </div>
   </div>
 </template>
 
 <style scoped>
-/* 浮层挂在 .main-col 顶部（提示条下方）：只覆盖主区域，不动下面的列表布局 */
 .cs {
-  position: absolute; left: 0; right: 0; top: 24px; bottom: 0; z-index: 6;
+  position: absolute; inset: 0; z-index: 6;
   display: flex; flex-direction: column; min-height: 0;
-  background: var(--bg-1); border-top: 1px solid var(--bd-1);
-  box-shadow: 0 -1px 0 0 var(--bd-0), var(--shadow);
+  background: var(--bg-1);
+  box-shadow: 0 -1px 0 0 var(--line), var(--shadow-pop);
 }
 .cs-head {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 8px;
-  height: 30px; padding: 0 10px; background: var(--bg-2); border-bottom: 1px solid var(--bd-0);
-  white-space: nowrap;
+  flex: 0 0 auto; display: flex; align-items: center; gap: var(--s-2);
+  height: 40px; padding: 0 var(--s-3) 0 var(--s-4);
+  background: var(--bg-2); border-bottom: 1px solid var(--line); white-space: nowrap;
 }
-.cs-head svg { color: var(--accent); }
-.cs-head b { font-size: 12px; color: var(--tx-0); }
-.cs-dir { max-width: 240px; overflow: hidden; text-overflow: ellipsis; font-family: var(--font-mono); }
-.cs-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; flex: 0 1 auto; }
-.cs-head .spacer { flex: 1; }
+.cs-head svg.ic { color: var(--accent-text); }
+.cs-head b { font-size: var(--fs-base); color: var(--tx-0); }
+.cs-dir { max-width: 240px; overflow: hidden; text-overflow: ellipsis; color: var(--tx-2); }
+.cs-sum { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--tx-2); font-size: var(--fs-sm); }
+.cs-head .sp { flex: 1; }
 .cs-seg { flex: 0 0 auto; }
-.cs-seg button { padding: 3px 7px; font-size: 11px; }
-.cs-btn { flex: 0 0 auto; height: 20px; padding: 0 7px; font-size: 11px; }
-
-.cs-body { flex: 1 1 auto; min-height: 0; overflow: auto; padding: 2px 0 6px; }
+.cs-seg button { padding: 0 8px; }
+.cs-body { flex: 1; min-height: 0; overflow: auto; }
 .cs-row {
-  display: flex; align-items: center; gap: 8px; height: 24px; padding: 0 10px;
-  border-bottom: 1px solid color-mix(in srgb, var(--bd-0) 55%, transparent);
-  color: var(--tx-1); font-size: 11.5px;
+  display: flex; align-items: center; gap: var(--s-2);
+  height: var(--row-h); padding: 0 var(--s-4);
+  border-bottom: 1px solid color-mix(in oklab, var(--line) 40%, transparent);
+  color: var(--tx-1); font-size: var(--fs-base);
 }
-.cs-row:hover { background: var(--hover); }
-.cs-row .t { flex: 0 0 58px; color: var(--tx-3); font-size: 10.5px; }
-.cs-row .badge { flex: 0 0 42px; justify-content: center; }
-.badge.moved { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--bd-1)); }
-.cs-row .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); cursor: pointer; }
-.cs-row .p:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
+.cs-row:hover { background: var(--bg-2); }
+.cs-row .t { flex: 0 0 62px; color: var(--tx-2); }
+.cs-row .badge { flex: 0 0 44px; }
+.cs-row .p {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); font-size: var(--fs-sm); cursor: pointer;
+}
+.cs-row .p:hover { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
 .cs-row .p.moved { display: flex; align-items: center; gap: 6px; cursor: default; }
 .cs-row .p.moved .old {
   flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--tx-3); text-decoration: line-through;
+  color: var(--tx-2); text-decoration: line-through;
 }
-.cs-row .p.moved .arr { flex: 0 0 auto; color: var(--tx-3); }
+.cs-row .p.moved .arr { flex: 0 0 auto; color: var(--tx-2); }
 .cs-row .p.moved .new { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
-.cs-row .p.moved .new:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
-/* 操作按钮常驻但压低存在感：只在 hover 时才出现的话，用户根本不知道这一行能打开/复制 */
-.cs-row .acts { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; opacity: .5; }
+.cs-row .p.moved .new:hover { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
+.cs-row .acts { flex: 0 0 auto; display: flex; align-items: center; gap: 2px; opacity: .55; }
 .cs-row:hover .acts, .cs-row:focus-within .acts { opacity: 1; }
-.cs-act { height: 18px; padding: 0 5px; }
-.cs-act svg { width: 12px; height: 12px; }
-
-.cs-empty {
-  display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 8px; padding: 46px 20px; color: var(--tx-2); text-align: center;
-}
-.cs-empty svg { color: var(--tx-3); }
-.cs-empty .t { color: var(--tx-1); font-size: 12.5px; }
-.cs-empty-note { padding: 14px 12px; }
-
 .cs-foot {
-  flex: 0 0 auto; display: flex; align-items: center; gap: 10px; height: 24px; padding: 0 10px;
-  border-top: 1px solid var(--bd-0); background: var(--bg-2); color: var(--tx-3); font-size: 10.5px;
-  white-space: nowrap; overflow: hidden;
+  flex: 0 0 auto; display: flex; align-items: center; gap: var(--s-3);
+  height: 30px; padding: 0 var(--s-4);
+  border-top: 1px solid var(--line); background: var(--bg-2);
+  color: var(--tx-2); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden;
 }
-.cs-foot .spacer { flex: 1; }
+.cs-foot .sp { flex: 1; }
 .cs-foot span { overflow: hidden; text-overflow: ellipsis; }
-
-@media (max-width: 880px) {
-  .cs-sum { display: none; }
-  .cs-head { gap: 6px; }
-}
-@media (max-width: 620px) {
-  .cs-dir { display: none; }
-  .cs-seg button { padding: 3px 6px; }
-}
+@media (max-width: 1100px) { .cs-sum { display: none; } }
+@media (max-width: 860px) { .cs-dir { display: none; } }
 </style>

@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import { formatSizeCompact } from '../utils/format.js'
 import { searchGlobal } from '../utils/globalSearchApi.js'
+import { settings } from '../composables/useSettings.js'
 
 const props = defineProps({
   open: { type: Boolean, default: false },
@@ -66,9 +67,13 @@ const runSearch = async () => {
   searchNote.value = ''
   totalHits.value = 0
   try {
-    const res = await searchGlobal(query, { limit: 60 })
+    const res = await searchGlobal(query, { limit: settings.search.limit })
     if (my !== seq) return
-    results.value = res.results
+    // 用户设置：目录是否参与、结果排序
+    let rows = (res.results || []).filter((r) => settings.search.includeDirs || !r.isDir)
+    if (settings.search.sort === 'size') rows = rows.slice().sort((a, b) => b.size - a.size)
+    else if (settings.search.sort === 'name') rows = rows.slice().sort((a, b) => a.name.localeCompare(b.name))
+    results.value = rows
     totalHits.value = res.total || res.results.length
     if (!res.ready) {
       searchNote.value = '全局索引尚未就绪，正在后台构建；稍后重试或按 Ctrl+K 运行“建立全局索引”'
@@ -95,7 +100,7 @@ watch(q, () => {
   active.value = 0
   clearTimeout(timer)
   if (isCommandMode.value) { results.value = []; return }
-  timer = setTimeout(runSearch, 160)
+  timer = setTimeout(runSearch, settings.search.debounceMs)
 })
 
 watch(() => props.open, async (v) => {
@@ -151,9 +156,9 @@ const onKey = (e) => {
 <template>
   <template v-if="open">
     <div class="overlay" @click="emit('close')" />
-    <div class="palette" role="dialog">
-      <div class="palette-input">
-        <Icon :name="isCommandMode ? 'zap' : 'search'" :size="15" />
+    <div class="palette" role="dialog" aria-label="命令与文件搜索">
+      <div class="pal-input">
+        <Icon :name="isCommandMode ? 'zap' : 'search'" :size="18" />
         <input
           ref="inputRef"
           v-model="q"
@@ -168,41 +173,45 @@ const onKey = (e) => {
         </span>
       </div>
 
-      <div class="palette-list">
-        <div v-if="searching" style="padding:10px 12px;color:var(--tx-3);font-size:11.5px">正在搜索…</div>
-        <div v-else-if="searchNote" style="padding:8px 12px;color:var(--warn);font-size:11.5px;line-height:1.7">{{ searchNote }}</div>
-        <div v-else-if="!items.length && !searchNote" style="padding:10px 12px;color:var(--tx-3);font-size:11.5px">
+      <div class="pal-list">
+        <div v-if="searching" class="pal-group section-note">正在搜索…</div>
+        <div v-else-if="searchNote" class="pal-group note warn"><Icon name="warn" :size="12" />{{ searchNote }}</div>
+        <div v-else-if="!items.length && !searchNote" class="pal-group section-note">
           <template v-if="isCommandMode">没有匹配的命令。</template>
           <template v-else-if="q.trim()">没有匹配的文件。语法：ext:zip size:&gt;1GB dir:node_modules !tmp type:dir</template>
           <template v-else>输入文件名开始搜索；Tab 切换到命令模式（&gt;）。</template>
         </div>
-        <div
-          v-for="(it, i) in items"
-          :key="it.kind + ':' + it.id"
-          class="palette-item"
-          :class="{ on: i === active }"
-          @mouseenter="active = i"
-          @click="choose(i)"
-        >
-          <Icon class="ico" :name="it.kind === 'cmd' ? (it.icon || 'zap') : (it.isDir ? 'folder' : 'file')" :size="14" />
-          <span class="main">
-            {{ it.label }}
-            <span v-if="it.path" class="p"> — {{ it.path }}</span>
-          </span>
-          <span class="right">{{ it.right }}</span>
-        </div>
+        <template v-else>
+          <div class="label pal-group">{{ isCommandMode ? '命令' : '结果' }}</div>
+          <div
+            v-for="(it, i) in items"
+            :key="it.kind + ':' + it.id"
+            class="pal-item"
+            :class="{ on: i === active }"
+            @mouseenter="active = i"
+            @click="choose(i)"
+          >
+            <Icon :name="it.kind === 'cmd' ? (it.icon || 'zap') : (it.isDir ? 'folder' : 'file')" :size="16" />
+            <span class="main">
+              {{ it.label }}
+              <span v-if="it.path" class="p">{{ it.path }}</span>
+            </span>
+            <span class="right">{{ it.right }}</span>
+          </div>
+        </template>
       </div>
 
-      <div class="palette-foot">
-        <span><kbd>↑</kbd><kbd>↓</kbd> 选择</span>
+      <div class="pal-foot">
+        <span><kbd>↑</kbd> <kbd>↓</kbd> 选择</span>
         <span><kbd>Enter</kbd> 打开</span>
         <span><kbd>Tab</kbd> 命令模式</span>
         <span><kbd>Esc</kbd> 关闭</span>
-        <span v-if="!isCommandMode && totalHits > 0" class="hits">
+        <span v-if="!isCommandMode && totalHits > 0">
           共 <b class="mono">{{ totalHits.toLocaleString() }}</b> 项命中
           <template v-if="totalHits > items.length"> · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 查看全部</template>
         </span>
-        <span style="margin-left:auto">文件搜索走全局索引；目录项回车进入并扫描</span>
+        <span class="sp"></span>
+        <span>文件搜索走全局索引；目录项回车进入并扫描</span>
       </div>
     </div>
   </template>

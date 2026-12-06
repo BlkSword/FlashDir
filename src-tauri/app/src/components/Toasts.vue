@@ -7,7 +7,7 @@ const { toasts } = useToasts()
 <template>
   <div class="toasts">
     <div v-for="t in toasts" :key="t.id" class="toast" :class="t.kind">
-      <Icon :name="t.kind === 'err' ? 'warn' : t.kind === 'warn' ? 'warn' : 'check'" :size="13" />
+      <Icon :name="t.kind === 'ok' ? 'check' : t.kind === 'err' ? 'warn' : 'info'" :size="14" />
       <span class="msg">{{ t.text }}</span>
     </div>
   </div>

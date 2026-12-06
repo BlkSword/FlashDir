@@ -115,6 +115,7 @@ FindFirstFileExW 目录遍历（非管理员回退）
 
 - **重复文件**：先按体积分组，再对候选做内容哈希，最后逐字节复核；硬链接会被识别并排除在"可回收"之外。
 - **开发缓存**：18 类（node_modules、target、.cargo/.rustup、.gradle、.m2、.nuget、__pycache__、venv、go/pkg/mod、Docker、WSL、Android SDK、Electron、npm、pip、Git、VS Code 等），按类别聚合并给出每一类的 Top 项。
+- **自定义匹配**：设置里可追加「额外视为开发缓存」的名称/通配（每行一条：不含 `*` 时按名称精确匹配，含 `*` 时按整名通配），命中项以「自定义匹配」类别并入开发缓存合计；另有「忽略名称」，可从自定义匹配、开发缓存 Top 项、以及整组都命中的重复文件组里排除。匹配对象是**当前目录的直接子项**，与后端分析口径一致。
 
 ## MCP：让 AI 客户端读这台机器
 
@@ -143,25 +144,47 @@ token 在 `~/.flashdir/mcp-token`，也可在应用内"设置"查看。
 
 ## 界面与快捷键
 
+设计系统（令牌、组件规范、对比度校验、落地路线）见 [docs/design/README.md](docs/design/README.md)。
+
 ```
-+-----+-----------+----------------------------+-----------+
-|图标 | 目录树    |  文件 / 增长 / 可回收      | 右栏      |   40px 顶栏：字标 · 面包屑 · 全盘搜索 · 主题
-|栏   |  卷容量   |                            | 六个标签  |   36px 工具栏：导航 · 扫描/刷新/强制/浏览 · 过滤 · 列表/热图 · 导出
-|52px |           |                            |  300px    |   24px 状态栏
-+-----+-----------+----------------------------+-----------+
+┌──────────────────────────────────────────────────────────────────┐
+│ 命令栏 44px：字标 · ← → ↑ · 面包屑（双击可编辑）·                  │
+│              统一输入框（过滤 / Enter 搜全盘）· 列表/热图 · 扫描 · ⋯ │
+├────┬──────────┬────────────────────────────────┬─────────────────┤
+│图标│ 目录树    │  文件 / 增长 / 可回收           │ 检查器           │
+│栏  │ 卷容量    │  文件表 4 列：名称 / 大小 /      │ 检查 | 目录      │
+│60px│ 232px    │  30 天变化 / 修改时间            │ 312px           │
+├────┴──────────┴────────────────────────────────┴─────────────────┤
+│ 状态栏 28px：MFT · USN · 来源/耗时 │ 索引 · MCP │ 选中 · 总计      │
+└──────────────────────────────────────────────────────────────────┘
 ```
 
 | 快捷键 | 作用 |
 |---|---|
 | `Ctrl+1/2/3` | 文件 / 增长 / 可回收 |
-| `Ctrl+Shift+1..6` | 右栏标签（检查 / 大文件 / 增长 / 重复 / 快照 / 开发） |
-| `Ctrl+I` | 跳到"检查" |
+| `Ctrl+Shift+1` / `2` | 检查器：检查 / 目录 |
+| `Ctrl+Shift+3..6` | 可回收视图（重复 / 开发缓存），以及快照（打开检查器·目录） |
+| `Ctrl+I` | 跳到「检查」 |
 | `Ctrl+K` | 命令面板与全盘搜索 |
-| `Ctrl+F` | 聚焦过滤框 |
+| `Ctrl+F` | 聚焦命令栏的统一输入框 |
 | `F5` | 增量刷新（USN 快路径） |
 | `Ctrl+Shift+R` | 强制全量重扫 |
-| `Ctrl+B` / `Ctrl+J` | 右栏 / 目录树 |
+| `Ctrl+B` / `Ctrl+J` | 检查器 / 目录树 |
 | `Backspace` / `Esc` | 上一级 / 关闭浮层 |
+
+设置（命令面板「设置」或图标栏底部齿轮）可配置：主题、图标颜色（默认绿色，可切中性）、行密度（舒适 30px / 紧凑 26px）、每页条数与默认排序、「30 天变化」列、搜索结果上限 / 排序 / 是否含目录 / 输入防抖、重复文件最小体积、开发缓存与重复组的最小展示体积、**开发缓存的自定义匹配项与忽略名称**（每行一条，支持 `*` 通配）、增长默认范围、监听轮询间隔，以及 MCP 端点。界面设置存于 `localStorage` 的 `flashdir.settings.v1`。
+
+## 界面预览
+
+以下截图使用**合成演示数据**（虚构工作区 C:/Users/lin/code/nebula，29 个条目），不含任何真实主机路径或用户信息；完整截图（深/浅色、文件/增长/可回收/热图/命令面板/搜索/设置，共 21 张）见 [docs/design/shots](docs/design/shots)。
+
+| 文件视图 | 增长视图 |
+|---|---|
+| ![文件视图](docs/design/shots/after/01-files-dark.png) | ![增长视图](docs/design/shots/after/04-growth-dark.png) |
+| **可回收视图** | **设置面板** |
+| ![可回收视图](docs/design/shots/after/06-reclaim-dark.png) | ![设置面板](docs/design/shots/after/16-settings-dark.png) |
+
+浅色主题与更多状态：[文件（浅色）](docs/design/shots/after/02-files-light.png) · [增长（浅色）](docs/design/shots/after/05-growth-light.png) · [可回收（浅色）](docs/design/shots/after/07-reclaim-light.png) · [热图](docs/design/shots/after/03-map-dark.png) · [命令面板](docs/design/shots/after/08-palette-dark.png) · [自定义匹配示例](docs/design/shots/after/19-reclaim-custom.png)。
 
 ## 安装与运行
 
@@ -214,7 +237,11 @@ FlashDir/
 │  │  └─ tests_regression.rs  随机变异对拍测试
 │  └─ app/src/               Vue 3 前端
 │     ├─ App.vue             状态与编排
-│     └─ components/         IconRail · FileTable · GrowthView · ReclaimView · ChangeStream · RightPanel …
+│     ├─ style.css            设计系统：令牌 + 基础组件 + 布局 + 视图样式
+│     ├─ composables/        useSettings（设置持久化）· useTheme · useToasts · useGlobalSearch
+│     ├─ utils/              format · hints · pattern（自定义匹配）· globalSearchApi
+│     └─ components/         CommandBar · IconRail · DirTree · FileTable · GrowthView ·
+│                            ReclaimView · SettingsPanel · RightPanel · Inspector · DirOverview · Sparkline …
 ├─ docs/perf.md             性能实测与**被证伪的尝试**
 └─ docs/mcp-design.md       MCP 设计说明
 ```
@@ -251,6 +278,9 @@ cd src-tauri && cargo build --release --features custom-protocol --bins
 ```
 
 发布构建必须带 `--features custom-protocol`，否则 `generate_context!` 会走 dev 分支、只嵌入 devUrl。
+
+**只改前端后重新打包 exe**：前端是在编译期由 `generate_context!` 嵌入二进制的，cargo 不跟踪 `app/dist` 的变化。
+若 `cargo build` 直接输出 `Finished`、而 `flashdir.exe` 的修改时间没变，先 `touch src-tauri/build.rs`（或 `cargo clean -p flashdir`）再构建——否则 exe 里还是旧界面。
 
 ## License
 

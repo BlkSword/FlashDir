@@ -1,12 +1,13 @@
 <script setup>
 import { computed, ref } from 'vue'
 import Icon from './Icon.vue'
-import {
-  formatSize, formatDateTime, formatRelative,
-  percentOf, heatLevel, heatVar, accessTimeReliable,
-} from '../utils/format.js'
+import { formatSize, formatDateTime, formatRelative, percentOf, heatLevel } from '../utils/format.js'
 import { hintFor } from '../utils/hints.js'
 
+// 文件表：7 列 → 4 列。
+// 名称（含行内提示）/ 大小（占比条 + 数值）/ 30 天变化 / 修改时间。
+// 「占父目录」并入占比条；「最近访问」在 Windows 默认设置下常年未启用，移到检查器；
+// 独立的「提示」列改成名称后的胶囊，只给真正值得动手的条目。
 const props = defineProps({
   items: { type: Array, default: () => [] },
   totalSize: { type: Number, default: 0 },
@@ -18,8 +19,13 @@ const props = defineProps({
   pageSize: { type: Number, default: 100 },
   filter: { type: String, default: '' },
   selectedPath: { type: String, default: '' },
-  // 空态文案要按实际扫描方式分支，旧实现不读这个值就硬提"MFT 直读"
   mftAvailable: { type: Boolean, default: false },
+  /** 目录级快照差值：{ [path]: deltaBytes }，来自 dir_history_diff */
+  deltaMap: { type: Object, default: () => ({}) },
+  deltaDays: { type: Number, default: 30 },
+  /** 设置：行内提示胶囊 / 「30 天变化」列 */
+  showHints: { type: Boolean, default: true },
+  showDelta: { type: Boolean, default: true },
 })
 const emit = defineEmits([
   'sort', 'select', 'open', 'context', 'page-change', 'page-size-change', 'up',
@@ -28,43 +34,41 @@ const emit = defineEmits([
 const body = ref(null)
 const selected = ref(-1)
 
-const columns = [
-  { key: 'name', label: '名称', sortable: true, width: 'minmax(180px,1fr)' },
+const allColumns = [
+  { key: 'name', label: '名称', sortable: true },
   { key: 'size', label: '大小', sortable: true, num: true },
-  { key: 'pct', label: '占父目录', sortable: false },
-  { key: 'mtime', label: '修改时间', sortable: true },
-  { key: 'atime', label: '最近访问', sortable: true },
-  { key: 'hint', label: '提示', sortable: false },
+  { key: 'delta', label: '变化', sortable: false, num: true },
+  { key: 'mtime', label: '修改时间', sortable: true, num: true },
 ]
+const columns = computed(() => (props.showDelta ? allColumns : allColumns.filter((c) => c.key !== 'delta')))
 
 const maxSize = computed(() => props.items.reduce((m, i) => Math.max(m, i.size), 0))
-const atimeReliable = computed(() => accessTimeReliable(props.items))
-const parentTotal = computed(() => props.parentTotal || props.totalSize || 0)
-
 const totalPages = computed(() => Math.max(1, Math.ceil(props.totalItems / props.pageSize)))
 const rangeStart = computed(() => (props.totalItems ? (props.page - 1) * props.pageSize + 1 : 0))
 const rangeEnd = computed(() => Math.min(props.totalItems, props.page * props.pageSize))
 
 const sortArrow = (key) =>
-  props.sortConfig.column === key ? (props.sortConfig.direction === 'desc' ? '▼' : '▲') : ''
-
-// 提示列只说"值得动手"的：可回收缓存 / 临时缓存路径 / 冷数据。
-// 目录不再统一打 DIR 徽标（文件夹图标与"类型"已经表达，那只是噪音）。
+  props.sortConfig.column === key ? (props.sortConfig.direction === 'desc' ? 'desc' : 'asc') : ''
 const hintOf = (item) => hintFor(item)
+const deltaOf = (item) => {
+  const d = props.deltaMap && props.deltaMap[item.path]
+  return typeof d === 'number' ? d : null
+}
+const itemsOf = computed(() => props.items)
 
-const selectRow = (idx) => {
+function selectRow(idx) {
   selected.value = idx
   const item = props.items[idx]
   if (item) emit('select', item)
 }
 
-const onKeydown = (e) => {
+function onKeydown(e) {
   if (!props.items.length) return
   if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault()
     const next = Math.min(props.items.length - 1, Math.max(0, (selected.value < 0 ? -1 : selected.value) + (e.key === 'ArrowDown' ? 1 : -1)))
     selectRow(next)
-    const el = body.value?.querySelector(`[data-idx="${next}"]`)
+    const el = body.value?.querySelector('[data-idx="' + next + '"]')
     el?.scrollIntoView({ block: 'nearest' })
   } else if (e.key === 'Enter') {
     const item = props.items[selected.value]
@@ -72,23 +76,19 @@ const onKeydown = (e) => {
   } else if (e.key === 'Backspace') {
     e.preventDefault()
     emit('up')
-  } else if (e.key === ' ') {
+  } else if (e.altKey && /^[1-4]$/.test(e.key)) {
     e.preventDefault()
-    const item = props.items[selected.value]
-    if (item) emit('select', item)
-  } else if (e.altKey && /^[1-6]$/.test(e.key)) {
-    e.preventDefault()
-    const col = columns[Number(e.key) - 1]
+    const col = columns.value[Number(e.key) - 1]
     if (col?.sortable) emit('sort', col.key)
   }
 }
 
-const onContext = (item, idx, e) => {
+function onContext(item, idx, e) {
   selectRow(idx)
   emit('context', { item, event: e })
 }
 
-const changePage = (p) => {
+function changePage(p) {
   if (p < 1 || p > totalPages.value) return
   selected.value = -1
   emit('page-change', p)
@@ -96,29 +96,27 @@ const changePage = (p) => {
 </script>
 
 <template>
-  <div class="table-wrap" tabindex="0" @keydown="onKeydown">
+  <div class="table-wrap" :class="{ 'no-delta': !showDelta }" tabindex="0" @keydown="onKeydown" style="display:flex;flex-direction:column;min-height:0;flex:1">
     <div class="thead">
-      <div />
       <div
         v-for="c in columns"
         :key="c.key"
-        :class="{ num: c.num, sortable: c.sortable }"
-        :style="c.key === 'name' ? 'grid-column: span 1' : ''"
-        :title="c.sortable ? '点击排序（Alt+' + (columns.indexOf(c) + 1) + '）' : ''"
+        :class="[{ sortable: c.sortable, r: c.num && c.key !== 'name' }, sortArrow(c.key) ? 'on' : '']"
+        :title="c.sortable ? '点击排序（Alt+' + columns.indexOf(c) + 1 + '）' : ''"
         @click="c.sortable && emit('sort', c.key)"
       >
-        {{ c.label }}
-        <span v-if="sortArrow(c.key)" class="arrow">{{ sortArrow(c.key) }}</span>
-        <span v-if="c.key === 'atime' && !atimeReliable" class="section-note" style="font-size:10px">(未启用)</span>
+        <template v-if="c.key === 'delta'">变化 · {{ deltaDays }} 天</template>
+        <template v-else>{{ c.label }}</template>
+        <span v-if="sortArrow(c.key)" class="arrow" :class="sortArrow(c.key)" />
       </div>
     </div>
 
     <div ref="body" class="tbody">
-      <div v-if="loading && !items.length" class="empty-state">
+      <div v-if="loading && !items.length" class="empty">
         <span class="spinner" />
         <span class="t">正在读取目录…</span>
       </div>
-      <div v-else-if="!items.length" class="empty-state">
+      <div v-else-if="!items.length" class="empty">
         <Icon name="search" :size="26" />
         <span class="t">{{ filter ? '没有匹配的条目' : '该目录为空或尚未扫描' }}</span>
         <span class="hint">
@@ -127,7 +125,7 @@ const changePage = (p) => {
             或检查 <span class="mono">ext:</span> 拼写。语法：<span class="mono">ext:zip size:&gt;1GB dir:node_modules !tmp type:file mtime:&gt;7d</span>
           </template>
           <template v-else>
-            在工具栏输入路径后按 Enter 扫描；
+            在命令栏输入路径后按 Enter 扫描；
             <template v-if="mftAvailable">当前可走 MFT 直读（秒级）。</template>
             <template v-else>当前未启用 MFT 直读，将回退目录遍历；以管理员身份重启可启用。</template>
           </template>
@@ -135,66 +133,57 @@ const changePage = (p) => {
       </div>
 
       <div
-        v-for="(item, idx) in items"
+        v-for="(item, idx) in itemsOf"
         :key="item.path"
         class="trow"
-        :class="{ odd: idx % 2 === 1, sel: item.path === selectedPath }"
+        :class="{ sel: item.path === selectedPath }"
         :data-idx="idx"
         @click="selectRow(idx)"
         @dblclick="emit('open', item)"
         @contextmenu.prevent="onContext(item, idx, $event)"
       >
-        <div>
-          <Icon :name="item.isDir ? 'folder' : 'file'" :size="13" />
-        </div>
         <div class="nm">
-          <span style="overflow:hidden;text-overflow:ellipsis">{{ item.name }}</span>
-          <span v-if="!item.isDir && item.name.includes('.')" class="ext">
-            {{ item.name.slice(item.name.lastIndexOf('.')).toLowerCase() }}
-          </span>
+          <Icon :name="item.isDir ? 'folder' : 'file'" :size="16" />
+          <span class="n" :title="item.path">{{ item.name }}</span>
+          <span v-if="showHints && hintOf(item).text" class="pill" :class="hintOf(item).cls">{{ hintOf(item).text }}</span>
         </div>
-        <div class="num">{{ formatSize(item.size) }}</div>
-        <div class="pct">
+        <div class="sz">
           <span class="track">
             <i
-              :style="{ width: percentOf(item.size, maxSize) + '%', background: heatVar(heatLevel(item.size, maxSize)) }"
+              :class="heatLevel(item.size, maxSize) >= 4 ? '' : 'calm'"
+              :style="heatLevel(item.size, maxSize) >= 4
+                ? { width: percentOf(item.size, maxSize) + '%', background: 'var(--heat-' + heatLevel(item.size, maxSize) + ')' }
+                : { width: percentOf(item.size, maxSize) + '%' }"
             />
           </span>
-          <span class="v">{{ percentOf(item.size, parentTotal).toFixed(1) }}%</span>
+          <span class="v" :title="'占本页最大项 ' + percentOf(item.size, maxSize).toFixed(1) + '% · 占父目录 ' + percentOf(item.size, parentTotal).toFixed(1) + '%'">
+            {{ formatSize(item.size) }}
+          </span>
         </div>
-        <div class="mono" :title="formatDateTime(item.mtime)">{{ formatDateTime(item.mtime) }}</div>
-        <div class="mono" :title="item.atime ? formatDateTime(item.atime) : '无访问时间'">
-          <template v-if="atimeReliable">{{ formatRelative(item.atime) }}</template>
-          <template v-else>{{ formatRelative(item.mtime) }}</template>
+        <div v-if="showDelta" class="r dl" :class="deltaOf(item) === null ? '' : deltaOf(item) > 0 ? 'up' : deltaOf(item) < 0 ? 'down' : ''">
+          <template v-if="deltaOf(item) === null || deltaOf(item) === 0"></template>
+          <template v-else>{{ deltaOf(item) > 0 ? '+' : '−' }}{{ formatSize(Math.abs(deltaOf(item))) }}</template>
         </div>
-        <div>
-          <span v-if="hintOf(item).text" class="badge" :class="hintOf(item).cls">{{ hintOf(item).text }}</span>
-        </div>
+        <div class="tm" :title="formatDateTime(item.mtime)">{{ formatRelative(item.mtime) }}</div>
       </div>
     </div>
 
-    <!-- 表尾只留"本页范围 / 总数"与分页：总量、大小、文件/目录数统一由状态栏出一次 -->
     <div class="tfoot">
-      <span>
-        显示 <b>{{ rangeStart }}–{{ rangeEnd }}</b> / <b>{{ totalItems.toLocaleString() }}</b> 项
-      </span>
-      <span class="pager">
+      <span>显示 <b>{{ rangeStart }}–{{ rangeEnd }}</b> / <b>{{ totalItems.toLocaleString() }}</b> 项</span>
+      <span class="spacer" />
+      <div class="pager">
         <button :disabled="page <= 1" title="第一页" @click="changePage(1)">«</button>
         <button :disabled="page <= 1" @click="changePage(page - 1)">上一页</button>
-        <span class="mono">{{ page }} / {{ totalPages }}</span>
+        <span class="cur">{{ page }} / {{ totalPages }}</span>
         <button :disabled="page >= totalPages" @click="changePage(page + 1)">下一页</button>
         <button :disabled="page >= totalPages" title="最后一页" @click="changePage(totalPages)">»</button>
-        <select
-          :value="pageSize"
-          style="height:18px;background:var(--bg-3);color:var(--tx-1);border:1px solid var(--bd-1);border-radius:3px;font:11px var(--font-mono)"
-          @change="emit('page-size-change', Number($event.target.value))"
-        >
+        <select :value="pageSize" @change="emit('page-size-change', Number($event.target.value))">
           <option :value="100">100/页</option>
           <option :value="200">200/页</option>
           <option :value="500">500/页</option>
           <option :value="1000">1000/页</option>
         </select>
-      </span>
+      </div>
     </div>
   </div>
 </template>

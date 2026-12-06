@@ -123,24 +123,18 @@ async function openPath(p) {
 <template>
   <div class="snap">
     <div class="snap-bar">
-      <button class="btn primary" :disabled="saving || !currentPath || !items.length" @click="save">
-        <span v-if="saving" class="spinner" />保存当前快照
+      <button class="btn sm" :disabled="saving || !currentPath || !items.length" @click="save">
+        <span v-if="saving" class="spinner" />保存当前
       </button>
-      <button class="btn" :disabled="comparing || snapshots.length < 2" @click="compareLatest">
-        <span v-if="comparing" class="spinner" />对比最近两次
-      </button>
-      <button class="btn" :disabled="comparing || !snapshots.length" @click="compareCurrent">对比当前</button>
-      <button class="btn" :disabled="selected.length !== 2 || comparing" @click="compareSelected">
-        对比所选（{{ selected.length }}/2）
-      </button>
-      <span class="spacer" style="flex:1" />
-      <span class="section-note">{{ snapshots.length }} 份快照</span>
+      <button class="btn sm" :disabled="comparing || snapshots.length < 2" @click="compareLatest">对比最近两次</button>
+      <button class="btn sm" :disabled="comparing || !snapshots.length" @click="compareCurrent">对比当前</button>
+      <button class="btn sm" :disabled="selected.length !== 2 || comparing" @click="compareSelected">对比所选 {{ selected.length }}/2</button>
     </div>
 
     <div class="snap-body">
       <div class="snap-list">
         <div v-if="!snapshots.length" class="section-note" style="padding:6px 0">
-          还没有快照。扫描目录后点"保存当前快照"，保存两份以上即可对比增长/清理情况。
+          还没有快照。扫描目录后点「保存当前」，保存两份以上即可对比增长 / 清理情况。
         </div>
         <div
           v-for="s in snapshots"
@@ -149,29 +143,27 @@ async function openPath(p) {
           :class="{ on: selected.includes(s.id) }"
           @click="pick(s.id)"
         >
-          <input type="checkbox" :checked="selected.includes(s.id)" @click.stop="pick(s.id)" />
-          <span class="t mono">{{ formatDateTime(s.scanTime) }}</span>
-          <span class="c mono">{{ s.itemCount.toLocaleString() }} 项</span>
-          <span class="s mono">{{ formatSizeCompact(s.totalSize) }}</span>
-          <span class="spacer" style="flex:1" />
-          <button class="chip" title="删除该快照" @click.stop="remove(s.id)">删除</button>
+          <span class="chk" :class="{ on: selected.includes(s.id) }" aria-hidden="true" />
+          <span class="t">{{ formatDateTime(s.scanTime) }}</span>
+          <span class="c">{{ s.itemCount.toLocaleString() }} 项</span>
+          <span class="s">{{ formatSizeCompact(s.totalSize) }}</span>
+          <span class="sp"></span>
+          <button class="ibtn sm" title="删除该快照" @click.stop="remove(s.id)"><Icon name="x" :size="12" /></button>
         </div>
       </div>
 
       <div v-if="diff" class="snap-diff">
         <div class="diff-summary">
-          <span class="badge" :class="net > 0 ? 'warn' : 'ok'">
-            净变化 {{ net > 0 ? '+' : '' }}{{ formatSize(net) }}
-          </span>
+          <span class="badge" :class="net > 0 ? 'bad' : 'ok'">净变化 {{ net > 0 ? '+' : '' }}{{ formatSize(net) }}</span>
           <span class="section-note">
-            新增 {{ summary?.addedCount ?? added.length }} 项（+{{ formatSize(diff.addedTotalSize || 0) }}）·
-            删除 {{ summary?.removedCount ?? removed.length }} 项（-{{ formatSize(diff.removedTotalSize || 0) }}）·
-            修改 {{ summary?.modifiedCount ?? modified.length }} 项（{{ (diff.modifiedDelta || 0) >= 0 ? '+' : '' }}{{ formatSize(diff.modifiedDelta || 0) }}）
+            新增 {{ summary?.addedCount ?? added.length }}（+{{ formatSize(diff.addedTotalSize || 0) }}）·
+            删除 {{ summary?.removedCount ?? removed.length }}（−{{ formatSize(diff.removedTotalSize || 0) }}）·
+            修改 {{ summary?.modifiedCount ?? modified.length }}
           </span>
         </div>
         <div class="diff-cols">
           <div class="diff-col">
-            <h5>新增 / 增长（{{ added.length + modified.filter((m) => m.delta > 0).length }}）</h5>
+            <h5>新增 / 增长</h5>
             <div class="list">
               <div v-for="i in added" :key="'a' + i.path" class="diff-row add" :title="i.path" @click="openPath(i.path)">
                 <span class="d">+{{ formatSizeCompact(i.size) }}</span>
@@ -184,21 +176,14 @@ async function openPath(p) {
             </div>
           </div>
           <div class="diff-col">
-            <h5>删除 / 缩小（{{ removed.length + modified.filter((m) => m.delta < 0).length }}）</h5>
+            <h5>删除 / 缩小</h5>
             <div class="list">
-              <!-- 已删除项的文件在磁盘上已经不存在，不做 @click（同列"缩小"项仍可用）；
-                   用 gone 类显式去掉可点击外观，避免误导用户以为能打开。 -->
-              <div
-                v-for="i in removed"
-                :key="'r' + i.path"
-                class="diff-row del gone"
-                :title="i.path + '（快照对比：该项已被删除，无法打开）'"
-              >
-                <span class="d">-{{ formatSizeCompact(i.size) }}</span>
+              <div v-for="i in removed" :key="'r' + i.path" class="diff-row del gone" :title="i.path + '（已被删除，无法打开）'">
+                <span class="d">−{{ formatSizeCompact(i.size) }}</span>
                 <span class="p">{{ i.path }}</span>
               </div>
               <div v-for="i in modified.filter((m) => m.delta < 0)" :key="'n' + i.path" class="diff-row del" :title="i.path" @click="openPath(i.path)">
-                <span class="d">-{{ formatSizeCompact(-i.delta) }}</span>
+                <span class="d">−{{ formatSizeCompact(-i.delta) }}</span>
                 <span class="p">{{ i.path }}</span>
               </div>
             </div>
@@ -210,29 +195,45 @@ async function openPath(p) {
 </template>
 
 <style scoped>
-.snap { display: flex; flex-direction: column; height: 100%; min-height: 0; padding: 9px 10px; }
-.snap-bar { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-.snap-bar .section-note { flex: 1 1 100%; }
-.snap-body { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 8px; }
-.snap-list { max-height: 34%; overflow: auto; border: 1px solid var(--bd-0); border-radius: var(--r); }
+.snap { display: flex; flex-direction: column; gap: var(--s-2); min-height: 0; }
+.snap-bar { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+.snap-body { display: flex; flex-direction: column; gap: var(--s-2); min-height: 0; }
+.snap-list { max-height: 190px; overflow: auto; border: 1px solid var(--line); border-radius: var(--r-2); }
 .snap-row {
-  display: flex; align-items: center; gap: 6px; height: 23px; padding: 0 6px;
-  border-bottom: 1px solid var(--bd-0); color: var(--tx-1); cursor: pointer; font-size: 11.5px;
+  display: flex; align-items: center; gap: var(--s-2);
+  height: 30px; padding: 0 var(--s-2);
+  border-bottom: 1px solid color-mix(in oklab, var(--line) 40%, transparent);
+  color: var(--tx-1); font-size: var(--fs-sm); cursor: pointer;
 }
 .snap-row:last-child { border-bottom: 0; }
-.snap-row:hover { background: var(--hover); }
-.snap-row.on { background: var(--sel); color: var(--tx-0); }
-/* 行宽只有 300px：时间列可压缩，项数/大小列定宽，删除按钮留出位置 */
+.snap-row:hover { background: var(--bg-2); }
+.snap-row.on { background: var(--accent-soft); color: var(--tx-0); }
+.chk { width: 14px; height: 14px; flex: 0 0 14px; border-radius: 4px; border: 1px solid var(--line-strong); }
+.chk.on { background: var(--accent-text); border-color: var(--accent-text); }
 .snap-row .t { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.snap-row .c { flex: 0 0 auto; color: var(--tx-3); font-size: 10.5px; }
+.snap-row .c { flex: 0 0 auto; color: var(--tx-2); }
 .snap-row .s { flex: 0 0 auto; color: var(--tx-0); }
-.snap-row .chip { padding: 0 6px; height: 19px; }
-.snap-diff { flex: 1; min-height: 0; display: flex; flex-direction: column; }
-.diff-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 6px; }
-.diff-summary .badge { flex: 0 0 auto; white-space: nowrap; }
+.snap-row .sp { flex: 1; }
+.snap-diff { display: flex; flex-direction: column; gap: var(--s-2); }
+.diff-summary { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.diff-summary .badge { flex: 0 0 auto; }
 .diff-summary .section-note { flex: 1 1 100%; }
-.diff-cols { flex: 1; min-height: 0; }
-/* 已删除项：去掉 .diff-row:hover 的高亮与手型，明确"不可打开" */
+.diff-cols { display: flex; flex-direction: column; gap: var(--s-2); }
+.diff-col { border: 1px solid var(--line); border-radius: var(--r-2); overflow: hidden; }
+.diff-col h5 {
+  margin: 0; padding: 4px 8px; background: var(--bg-2); border-bottom: 1px solid var(--line);
+  color: var(--tx-2); font-size: var(--fs-micro); font-weight: 600; letter-spacing: .06em; text-transform: uppercase;
+}
+.diff-col .list { max-height: 150px; overflow: auto; }
+.diff-row { display: flex; align-items: center; gap: var(--s-2); height: 26px; padding: 0 8px; font-size: var(--fs-sm); cursor: pointer; }
+.diff-row:hover { background: var(--bg-2); }
+.diff-row .d { flex: 0 0 64px; text-align: right; font-weight: 600; }
+.diff-row.add .d { color: var(--up); }
+.diff-row.del .d { color: var(--down); }
+.diff-row .p {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-family: var(--font-mono); color: var(--tx-1);
+}
 .diff-row.gone { cursor: default; }
 .diff-row.gone:hover { background: none; }
 </style>

@@ -11,8 +11,8 @@ const props = defineProps({
 const emit = defineEmits(['close', 'pick'])
 
 const style = computed(() => {
-  const w = 210
-  const h = Math.min(360, props.items.length * 26 + 10)
+  const w = 220
+  const h = Math.min(400, props.items.length * 30 + 12)
   const left = Math.min(props.x, window.innerWidth - w - 8)
   const top = Math.min(props.y, window.innerHeight - h - 8)
   return { left: left + 'px', top: top + 'px' }
@@ -30,7 +30,7 @@ onUnmounted(() => document.removeEventListener('mousedown', onDoc, true))
     <template v-for="(it, i) in items" :key="i">
       <hr v-if="it.sep" />
       <button v-else :disabled="it.disabled" @click="emit('pick', it.id); emit('close')">
-        <Icon :name="it.icon || 'right'" :size="13" />
+        <Icon :name="it.icon || 'right'" :size="14" />
         {{ it.label }}
       </button>
     </template>

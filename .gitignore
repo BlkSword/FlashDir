@@ -40,6 +40,12 @@ Thumbs.db
 .env
 .env.local
 .env.*.local
+
+# 本地构建配置（文件自身注明不入库）
+src-tauri/.cargo/
+
+# 设计验证用的临时 mock 环境
+src-tauri/app/.design-harness/
 .claude/settings.local.json
 CLAUDE.md
 DELETION_LOG.md

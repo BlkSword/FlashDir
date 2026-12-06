@@ -1,11 +1,11 @@
 <script setup>
-import { ref, reactive, computed, watch, onMounted, onUnmounted, nextTick } from 'vue'
+import { ref, reactive, computed, watch, watchEffect, onMounted, onUnmounted, nextTick } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 
-import TitleBar from './components/TitleBar.vue'
+import CommandBar from './components/CommandBar.vue'
+import SettingsPanel from './components/SettingsPanel.vue'
 import IconRail from './components/IconRail.vue'
-import Toolbar from './components/Toolbar.vue'
 import DirTree from './components/DirTree.vue'
 import FileTable from './components/FileTable.vue'
 import GrowthView from './components/GrowthView.vue'
@@ -24,6 +24,7 @@ import ChangeStream from './components/ChangeStream.vue'
 import { useTheme } from './composables/useTheme.js'
 import { useToasts } from './composables/useToasts.js'
 import { useGlobalSearch } from './composables/useGlobalSearch.js'
+import { settings } from './composables/useSettings.js'
 import { formatSize, formatDateTime, formatRelative, formatError, getParentPath, normalizePath, accessTimeReliable } from './utils/format.js'
 import { searchGlobal } from './utils/globalSearchApi.js'
 
@@ -41,16 +42,42 @@ const mftAvailable = ref(false)
 const isAdmin = ref(false)
 const loading = ref(false)
 const filter = ref('')
-const sortConfig = ref({ column: 'size', direction: 'desc' })
+/* 排序 / 分页的初始值来自用户设置（设置面板可改，见 useSettings.js） */
+const SORT_MAP = {
+  'size-desc': { column: 'size', direction: 'desc' },
+  'size-asc': { column: 'size', direction: 'asc' },
+  'name-asc': { column: 'name', direction: 'asc' },
+  'mtime-desc': { column: 'mtime', direction: 'desc' },
+}
+const sortFromSettings = () => SORT_MAP[settings.files.sort] || SORT_MAP['size-desc']
+const sortConfig = ref(sortFromSettings())
 const page = ref(1)
-const pageSize = ref(200)
+const pageSize = ref(settings.files.pageSize)
+
+/** 设置 → DOM 属性（图标颜色 / 行密度）+ 分页、排序联动 */
+watchEffect(() => {
+  const root = document.documentElement
+  root.dataset.icons = settings.appearance.icons
+  root.dataset.density = settings.appearance.density
+})
+watch(() => settings.files.pageSize, (n) => {
+  pageSize.value = n
+  page.value = 1
+  if (currentPath.value) loadPage()
+})
+watch(() => settings.files.sort, () => {
+  sortConfig.value = sortFromSettings()
+  page.value = 1
+  if (currentPath.value) loadPage()
+})
+
 /** 文件视图内部的显示方式（list / map）：热图已降级到这里，不再与主视图平级 */
 const view = ref('list')
 /** 主视图：files = 文件表，growth = 增长，reclaim = 可回收。
  *  最左侧 IconRail 控制它（Ctrl+1/2/3）；view 只描述"文件视图里怎么画"。 */
 const mainView = ref('files')
 /** 右栏当前标签：检查 / 大文件 / 增长 / 重复 / 快照 / 开发 */
-const panelTab = ref('insp')
+const panelTab = ref('item')
 const selectedItem = ref(null)
 const treeVisible = ref(true)
 /** 右栏（六标签工作区）是否展开；折叠后列宽 0，列表占满 */
@@ -132,8 +159,14 @@ async function runGlobalSearch(q, { append = false } = {}) {
     const res = await searchGlobal(query, { limit: SEARCH_PAGE, offset })
     // 过期响应连提示都不能弹：旧查询的"索引未就绪/无匹配"会盖掉新查询的结论
     if (my !== searchSeq) return
-    if (append) searchResults.value = searchResults.value.concat(res.results)
-    else searchResults.value = res.results
+    // 用户设置：是否包含目录、结果排序（相关度沿用后端打分）
+    const rows = (res.results || []).filter((r) => settings.search.includeDirs || !r.isDir)
+    if (!append) {
+      if (settings.search.sort === 'size') rows.sort((a, b) => b.size - a.size)
+      else if (settings.search.sort === 'name') rows.sort((a, b) => a.name.localeCompare(b.name))
+    }
+    if (append) searchResults.value = searchResults.value.concat(rows)
+    else searchResults.value = rows
     searchTotal.value = res.total
     searchTruncated.value = res.truncated
     searchElapsed.value = Math.round(performance.now() - t0)
@@ -347,6 +380,40 @@ async function loadPage({ record = false, force = false } = {}) {
   }
 }
 
+/* ── 目录级变化（默认 30 天）─────────────────────────────────
+   文件表的「变化」列来自目录级快照：dir_history_list 取范围内最早 / 最新两份，
+   dir_history_diff 拿 grown / shrunk / added / removed（都带绝对路径）。
+   只在切目录与刷新时拉一次；不足两份快照或失败时整列留空，不弹错。 */
+const DELTA_DAYS = 30
+const deltaMap = ref({})
+let deltaSeq = 0
+async function loadDeltas(path) {
+  const my = ++deltaSeq
+  deltaMap.value = {}
+  if (!path) return
+  try {
+    const list = await invoke('dir_history_list', { path, days: DELTA_DAYS })
+    if (my !== deltaSeq) return
+    const snaps = (list || []).slice().sort((a, b) => (a.scanTime || 0) - (b.scanTime || 0))
+    if (snaps.length < 2) return
+    const diff = await invoke('dir_history_diff', {
+      path,
+      fromId: snaps[0].id,
+      toId: snaps[snaps.length - 1].id,
+      limit: 500,
+    })
+    if (my !== deltaSeq) return
+    const map = {}
+    for (const d of diff?.grown || []) map[d.path] = d.delta
+    for (const d of diff?.shrunk || []) map[d.path] = d.delta
+    for (const d of diff?.added || []) map[d.path] = d.toSize || d.delta
+    for (const d of diff?.removed || []) map[d.path] = -Math.abs(d.fromSize || d.delta || 0)
+    deltaMap.value = map
+  } catch (e) {
+    if (my === deltaSeq) deltaMap.value = {}
+  }
+}
+
 async function scanPath(path, { force = false, record = true } = {}) {
   const p = normalizePath((path || '').trim())
   if (!p) {
@@ -363,6 +430,7 @@ async function scanPath(path, { force = false, record = true } = {}) {
   selectedItem.value = null
   scanPhase.value = { phase: '', message: '' }
   await loadPage({ record, force })
+  loadDeltas(p)
   refreshVolumes()
   loadSnapshotCount()
   addScanToIndex(p, { force })
@@ -406,10 +474,12 @@ function refresh() {
   // 刷新（F5 / 工具栏）同样把当前目录重扫了一遍：流水到此为止，与 applyWatchRefresh 保持一致
   if (watchStream.value.length) clearWatchStream()
   loadPage({ force: false })
+  loadDeltas(currentPath.value)
 }
 function forceRescan() {
   if (watchStream.value.length) clearWatchStream()
   loadPage({ force: true })
+  loadDeltas(currentPath.value)
 }
 async function cancelScan() {
   try {
@@ -425,7 +495,7 @@ async function cancelScan() {
    事件 'dir-changes' → { path, added, removed, modified, at, fallback }。
    设计的核心约束：事件只用来"提示"，绝不自动重扫——大目录上每次重扫都是几十万条
    IPC，盯目录变化时最贵的动作恰恰是这个。 */
-const WATCH_INTERVAL_SECS = 3
+/** 监听轮询间隔来自用户设置（settings.watch.intervalSecs，秒） */
 const watchOn = ref(false)
 const watchBusy = ref(false)
 /** 正在监听的目录（后端给的事件可能来自上一个目录，必须按它过滤） */
@@ -481,7 +551,7 @@ async function startWatch() {
   if (watchBusy.value || watchOn.value) return
   watchBusy.value = true
   try {
-    await invoke('watch_start', { path: currentPath.value, intervalSecs: WATCH_INTERVAL_SECS })
+    await invoke('watch_start', { path: currentPath.value, intervalSecs: settings.watch.intervalSecs })
     watchOn.value = true
     watchDir.value = currentPath.value
     resetWatchChanges()
@@ -603,7 +673,7 @@ function onFilterInput(v) {
   filterTimer = setTimeout(() => {
     page.value = 1
     loadPage()
-  }, 220)
+  }, settings.search.debounceMs)
 }
 function changePage(p) {
   page.value = p
@@ -707,12 +777,29 @@ function onContextPick(id) {
   else if (id === 'copyName') copyText(item.name)
   else if (id === 'searchHere') searchHereInDir(item.path)
   else if (id === 'globalSearch') { paletteSeed.value = item.name; paletteOpen.value = true }
-  else if (id === 'dupes') { panelTab.value = 'dupes'; panelVisible.value = true }
+  else if (id === 'dupes') { mainView.value = 'reclaim' }
   else if (id === 'snapshot') saveSnapshot(currentPath.value)
 }
 
 /** 关闭命令面板并清空预填词。paletteSeed 只应由右键「全局搜索同名文件」写入，
  *  用完必须清掉，否则之后每次 Ctrl+K 都会带着上次的文件名并自动发起搜索。 */
+function openPalette() {
+  paletteSeed.value = ''
+  paletteOpen.value = true
+}
+
+/** 目录选择器：Tauri dialog 插件（withGlobalTauri 注入） */
+async function browse() {
+  const dialog = window.__TAURI__?.dialog
+  if (!dialog?.open) return
+  try {
+    const picked = await dialog.open({ directory: true, multiple: false, title: '选择要扫描的目录' })
+    if (picked) scanPath(typeof picked === 'string' ? picked : picked.path)
+  } catch (e) {
+    /* 用户取消或权限不足：静默 */
+  }
+}
+
 function closePalette() {
   paletteOpen.value = false
   paletteSeed.value = ''
@@ -874,8 +961,9 @@ const commands = computed(() => [
   { id: 'search-global', label: '用当前关键字做全局搜索', icon: 'search', keywords: 'search global find', shortcut: 'Enter' },
     { id: 'index-sync', label: '增量同步索引（USN）', icon: 'refresh', keywords: 'usn sync 同步 索引', shortcut: '' },
   { id: 'snapshot', label: '保存当前目录快照', icon: 'clock', keywords: 'snapshot save' },
-  { id: 'dupes', label: '重复文件检测', icon: 'dupes', keywords: 'duplicate same' },
-  { id: 'dev', label: '开发缓存分析', icon: 'dev', keywords: 'node_modules target cache' },
+  { id: 'dupes', label: '可回收视图：重复文件', icon: 'dupes', keywords: 'duplicate same 重复' },
+  { id: 'dev', label: '可回收视图：开发缓存', icon: 'dev', keywords: 'node_modules target cache 开发' },
+    { id: 'panel-dir', label: '检查器：目录走势与快照', icon: 'folder', keywords: 'panel dir 目录 快照' },
   { id: 'view-files', label: '主视图：文件', icon: 'folder', keywords: 'view files 文件' },
   { id: 'view-growth', label: '主视图：增长', icon: 'up', keywords: 'view growth 增长' },
   { id: 'view-reclaim', label: '主视图：可回收', icon: 'tray', keywords: 'view reclaim 可回收 清理' },
@@ -885,7 +973,7 @@ const commands = computed(() => [
   { id: 'theme', label: '切换主题（跟随系统 / 深色 / 浅色）', icon: 'sun', keywords: 'theme dark light' },
   { id: 'diagnostics', label: '运行诊断', icon: 'info', keywords: 'diagnostics debug' },
   { id: 'mcp-config', label: 'MCP：复制 AI 客户端配置（Claude Desktop / Cursor）', icon: 'dev', keywords: 'mcp ai claude cursor config' },
-  { id: 'settings', label: '设置：MCP 端点开关与端口', icon: 'settings', keywords: 'settings mcp port enable disable' },
+  { id: 'settings', label: '设置：外观 / 文件 / 搜索 / 可回收 / MCP', icon: 'settings', keywords: 'settings 设置 theme icon density page sort search reclaim mcp port' },
   { id: 'admin', label: '以管理员重启（启用 MFT / USN）', icon: 'shield', keywords: 'admin elevate mft' },
   { id: 'about', label: '关于 FlashDir', icon: 'info', keywords: 'about version' },
 ])
@@ -900,8 +988,9 @@ function runCommand(id) {
     'search-global': () => runGlobalSearch(filter.value),
         'index-sync': () => syncIndexNow(),
     snapshot: () => saveSnapshot(currentPath.value),
-    dupes: () => { panelTab.value = 'dupes'; panelVisible.value = true },
-    dev: () => { panelTab.value = 'dev'; panelVisible.value = true },
+    dupes: () => { mainView.value = 'reclaim' },
+    dev: () => { mainView.value = 'reclaim' },
+    'panel-dir': () => { panelVisible.value = true; panelTab.value = 'dir' },
     'view-files': () => { mainView.value = 'files' },
     'view-growth': () => { mainView.value = 'growth' },
     'view-reclaim': () => { mainView.value = 'reclaim' },
@@ -924,7 +1013,7 @@ function runCommand(id) {
 }
 
 /* ── 键盘 ───────────────────────────────────────────────── */
-const panelTabs = ['insp', 'big', 'growth', 'dupes', 'snapshot', 'dev']
+const panelTabs = ['item', 'dir']
 /** rail 上的三个主视图，顺序与 Ctrl+1/2/3 一致 */
 const MAIN_VIEW_KEYS = ['files', 'growth', 'reclaim']
 function onKeydown(e) {
@@ -957,7 +1046,7 @@ function onKeydown(e) {
   if (e.key === 'F5') { e.preventDefault(); refresh(); return }
   if (mod && (e.key === 'f' || e.key === 'F')) {
     e.preventDefault()
-    document.querySelector('.filter-box input')?.focus()
+    document.querySelector('.omni input')?.focus()
     return
   }
   // Ctrl+B 收右栏（原洞察坞的位置由右栏接管），Ctrl+J 收目录树：洞察坞没了以后，
@@ -965,7 +1054,7 @@ function onKeydown(e) {
   if (mod && (e.key === 'b' || e.key === 'B')) { e.preventDefault(); panelVisible.value = !panelVisible.value; return }
   if (mod && (e.key === 'j' || e.key === 'J')) { e.preventDefault(); treeVisible.value = !treeVisible.value; return }
   // Ctrl+I 直取"检查"标签：旧习惯是按它看选中项详情，标签多了以后不该再靠翻
-  if (mod && (e.key === 'i' || e.key === 'I')) { e.preventDefault(); panelVisible.value = true; panelTab.value = 'insp'; return }
+  if (mod && (e.key === 'i' || e.key === 'I')) { e.preventDefault(); panelVisible.value = true; panelTab.value = 'item'; return }
   // Ctrl+1/2/3 = 点 rail 上的三个主视图；右栏六个标签改挂 Ctrl+Shift+1..6
   // （1..3 已归主视图；右栏标签另有 Ctrl+I 直达"检查"，不会因此失去入口）。
   // Shift+数字在多数布局下 e.key 会变成 !@#，只按 key 匹配会漏，所以同时认 e.code。
@@ -975,8 +1064,10 @@ function onKeydown(e) {
   if (mod && digit) {
     e.preventDefault()
     if (e.shiftKey) {
-      panelVisible.value = true
-      panelTab.value = panelTabs[digit - 1]
+      // 1 检查 / 2 目录 / 5 目录（快照）打开检查器；3 可回收 / 4 重复 / 6 开发 切到可回收主视图
+      if (digit === 1) { panelVisible.value = true; panelTab.value = 'item' }
+      else if (digit === 2 || digit === 5) { panelVisible.value = true; panelTab.value = 'dir' }
+      else { mainView.value = 'reclaim' }
     } else if (digit <= MAIN_VIEW_KEYS.length) {
       mainView.value = MAIN_VIEW_KEYS[digit - 1]
     }
@@ -1077,95 +1168,99 @@ onUnmounted(() => {
 
 watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
 </script>
-
 <template>
-  <svg style="display:none" aria-hidden="true">
-    <symbol id="i-drive" viewBox="0 0 16 16"><rect x="1.5" y="3.5" width="13" height="9" rx="1"/><path d="M1.5 9.5h13"/><circle cx="12" cy="11.5" r=".7"/></symbol>
+  <svg style="display:none" aria-hidden="true" focusable="false">
+    <symbol id="i-mark" viewBox="0 0 24 24"><path d="M13.32 8.15L10 8.15L8.4 6.35L3 6.35L3 19.35A2 2 0 0 0 5 21.35L19 21.35A2 2 0 0 0 21 19.35L21 12.55L19.82 11.37"/><path d="M17.93 2.65L13.66 10.09L16.37 9.86L15.91 15.48L20.28 7.71L17.57 7.94Z"/></symbol>
+    <symbol id="i-left" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
+    <symbol id="i-right" viewBox="0 0 16 16"><path d="M10 3.5L5.5 8 10 12.5"/></symbol>
+    <symbol id="i-up" viewBox="0 0 16 16"><path d="M3.5 10L8 5.5 12.5 10"/></symbol>
+    <symbol id="i-down" viewBox="0 0 16 16"><path d="M3.5 6L8 10.5 12.5 6"/></symbol>
     <symbol id="i-folder" viewBox="0 0 16 16"><path d="M1.5 3.5h4l1.2 1.5h7.8v7.5h-13z"/></symbol>
     <symbol id="i-folder-open" viewBox="0 0 16 16"><path d="M1.5 3.5h4l1.2 1.5h6.8v2"/><path d="M1.5 5.5h13l-1.6 7h-11.4z"/></symbol>
     <symbol id="i-file" viewBox="0 0 16 16"><path d="M3.5 1.5h6l3 3v10h-9z"/><path d="M9.5 1.5v3h3"/></symbol>
     <symbol id="i-search" viewBox="0 0 16 16"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5L14 14"/></symbol>
-    <symbol id="i-scan" viewBox="0 0 16 16"><path d="M2 8a6 6 0 0 1 12 0"/><path d="M8 8l3.5-3.5"/><circle cx="8" cy="8" r="1"/></symbol>
-    <symbol id="i-zap" viewBox="0 0 16 16"><path d="M9 1.5L3.5 9h4L7 14.5 12.5 7h-4z"/></symbol>
-    <symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
-    <symbol id="i-xc" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></symbol>
-    <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.8-4.1"/><path d="M13.5 2v3.5H10"/></symbol>
     <symbol id="i-filter" viewBox="0 0 16 16"><path d="M2 4h12M4.5 8h7M6.5 12h3"/></symbol>
-    <symbol id="i-right" viewBox="0 0 16 16"><path d="M6 3.5L10.5 8 6 12.5"/></symbol>
-    <symbol id="i-left" viewBox="0 0 16 16"><path d="M10 3.5L5.5 8 10 12.5"/></symbol>
-    <symbol id="i-down" viewBox="0 0 16 16"><path d="M3.5 6L8 10.5 12.5 6"/></symbol>
-    <symbol id="i-up" viewBox="0 0 16 16"><path d="M3.5 10L8 5.5 12.5 10"/></symbol>
+    <symbol id="i-scan" viewBox="0 0 16 16"><path d="M2 8a6 6 0 0 1 12 0"/><path d="M8 8l3.5-3.5"/><circle cx="8" cy="8" r="1"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 16 16"><path d="M13.5 8a5.5 5.5 0 1 1-1.8-4.1"/><path d="M13.5 2v3.5H10"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 16 16"><path d="M9 1.5L3.5 9h4L7 14.5 12.5 7h-4z"/></symbol>
+    <symbol id="i-dots" viewBox="0 0 16 16"><circle cx="3.5" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"/><circle cx="12.5" cy="8" r=".9" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-list" viewBox="0 0 16 16"><path d="M2.5 4h11M2.5 8h11M2.5 12h11"/></symbol>
     <symbol id="i-grid" viewBox="0 0 16 16"><rect x="2" y="2" width="5" height="5"/><rect x="9" y="2" width="5" height="3"/><rect x="2" y="9" width="5" height="5"/><rect x="9" y="7" width="5" height="7"/></symbol>
-    <symbol id="i-diff" viewBox="0 0 16 16"><path d="M4 2.5v11M12 2.5v11M4 6h3M9 10h3"/></symbol>
-    <symbol id="i-dupes" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="8" height="8"/><path d="M5.5 13.5h8v-8"/></symbol>
-    <symbol id="i-dev" viewBox="0 0 16 16"><path d="M6 3.5L2.5 8 6 12.5M10 3.5L13.5 8 10 12.5"/></symbol>
-    <symbol id="i-settings" viewBox="0 0 16 16"><path d="M2 5h5M11.4 5H14M2 11h2.6M9 11h5"/><circle cx="9.2" cy="5" r="1.7"/><circle cx="6.8" cy="11" r="1.7"/></symbol>
-    <symbol id="i-tray" viewBox="0 0 16 16"><path d="M8 2v7.5M5 6.5L8 9.5l3-3M2.5 13.5h11"/></symbol>
-    <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 5.2v.6"/></symbol>
-    <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></symbol>
-    <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.8l5 2v4c0 3-2.2 5.4-5 6.4-2.8-1-5-3.4-5-6.4v-4z"/></symbol>
-    <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8"/><path d="M2.5 10.5v-8h8"/></symbol>
-    <symbol id="i-pencil" viewBox="0 0 16 16"><path d="M11 2.5l2.5 2.5L6 12.5 2.5 13.5 3.5 10z"/></symbol>
-    <symbol id="i-check" viewBox="0 0 16 16"><path d="M3 8.5l3.5 3.5L13 5"/></symbol>
-    <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.5l6 11H2z"/><path d="M8 6.5v3.5M8 11.6v.4"/></symbol>
+    <symbol id="i-trend" viewBox="0 0 16 16"><path d="M2 12.2l3.6-3.9 2.5 2.2L14 4.4"/><path d="M10.4 4.4H14v3.6"/></symbol>
+    <symbol id="i-recycle" viewBox="0 0 16 16"><path d="M3.2 9.5a4.9 4.9 0 0 1 8.3-4.1"/><path d="M12.8 6.5a4.9 4.9 0 0 1-8.3 4.1"/><path d="M11.6 2.9v3.6H8"/><path d="M4.4 13.1V9.5H8"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8s-2.4 4.5-6.5 4.5S1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/></symbol>
     <symbol id="i-tree" viewBox="0 0 16 16"><path d="M3 3h5M3 3v9h5M6 7.5h4M6 12h4"/></symbol>
     <symbol id="i-panel" viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10"/><path d="M10 3v10"/></symbol>
     <symbol id="i-sun" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.5 3.5l1.1 1.1M11.4 11.4l1.1 1.1M12.5 3.5l-1.1 1.1M4.6 11.4l-1.1 1.1"/></symbol>
     <symbol id="i-moon" viewBox="0 0 16 16"><path d="M13 10.5A5.5 5.5 0 0 1 5.5 3a5.5 5.5 0 1 0 7.5 7.5z"/></symbol>
     <symbol id="i-auto" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 2v12"/><path d="M8 2a6 6 0 0 1 0 12z" fill="currentColor" stroke="none"/></symbol>
-    <symbol id="i-min" viewBox="0 0 16 16"><path d="M3 8h10"/></symbol>
-    <symbol id="i-max" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9"/></symbol>
-    <symbol id="i-grip" viewBox="0 0 16 16"><path d="M3 6h10M3 10h10"/></symbol>
-    <!-- 增长：折线上升 + 箭头。旧的"向上箭头"读起来像"上传/展开"，和"增长视图"不是一回事。 -->
-    <symbol id="i-trend" viewBox="0 0 16 16"><path d="M2 12.2l3.6-3.9 2.5 2.2L14 4.4"/><path d="M10.4 4.4H14v3.6"/></symbol>
-    <!-- 可回收：循环箭头。旧的"下载箭头"读起来像"导出"，语义也不对。 -->
-    <symbol id="i-recycle" viewBox="0 0 16 16"><path d="M3.2 9.5a4.9 4.9 0 0 1 8.3-4.1"/><path d="M12.8 6.5a4.9 4.9 0 0 1-8.3 4.1"/><path d="M11.6 2.9v3.6H8"/><path d="M4.4 13.1V9.5H8"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 16 16"><path d="M2 5h5M11.4 5H14M2 11h2.6M9 11h5"/><circle cx="9.2" cy="5" r="1.7"/><circle cx="6.8" cy="11" r="1.7"/></symbol>
+    <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 7v4M8 5.2v.6"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 16 16"><path d="M8 2.5l6 11H2z"/><path d="M8 6.5v3.5M8 11.6v.4"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.5" y="5.5" width="8" height="8"/><path d="M2.5 10.5v-8h8"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 16 16"><path d="M11 2.5l2.5 2.5L6 12.5 2.5 13.5 3.5 10z"/></symbol>
+    <symbol id="i-external" viewBox="0 0 16 16"><path d="M9.5 2.5h4v4M13.5 2.5L7 9M12 9.5v4h-9.5v-9.5h4"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></symbol>
+    <symbol id="i-diff" viewBox="0 0 16 16"><path d="M4 2.5v11M12 2.5v11M4 6h3M9 10h3"/></symbol>
+            <symbol id="i-dupes" viewBox="0 0 16 16"><rect x="2.5" y="2.5" width="8" height="8"/><path d="M5.5 13.5h8v-8"/></symbol>
+    <symbol id="i-dev" viewBox="0 0 16 16"><path d="M6 3.5L2.5 8 6 12.5M10 3.5L13.5 8 10 12.5"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 1.8l5 2v4c0 3-2.2 5.4-5 6.4-2.8-1-5-3.4-5-6.4v-4z"/></symbol>
+    <symbol id="i-check" viewBox="0 0 16 16"><path d="M3 8.5l3.5 3.5L13 5"/></symbol>
+    <symbol id="i-x" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8"/></symbol>
+    <symbol id="i-xc" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6"/><path d="M5.8 5.8l4.4 4.4M10.2 5.8l-4.4 4.4"/></symbol>
+    <symbol id="i-history" viewBox="0 0 16 16"><path d="M2.5 8a5.5 5.5 0 1 0 1.6-3.9"/><path d="M2.5 2v3h3"/><path d="M8 5v3l2 1.2"/></symbol>
+    <symbol id="i-tray" viewBox="0 0 16 16"><path d="M8 2v7.5M5 6.5L8 9.5l3-3M2.5 13.5h11"/></symbol>
   </svg>
 
   <div class="fd-app">
-    <TitleBar
+    <CommandBar
       :path="currentPath"
       :total-items="totalItems"
-      :theme="themeMode"
-      @navigate="navigate"
-      @scan="scanPath($event)"
-      @command="paletteOpen = true"
-      @cycle-theme="cycleTheme"
-    />
-
-    <Toolbar
-      :path="currentPath"
       :loading="loading"
       :filter="filter"
       :hits="totalItems"
       :view="view"
       :main-view="mainView"
+      :theme="themeMode"
       :can-back="navIndex > 0"
       :can-forward="navIndex < navStack.length - 1"
       :can-up="!!currentPath && getParentPath(currentPath) !== currentPath"
+      @navigate="navigate"
       @scan="scanPath($event)"
       @force-scan="forceRescan"
       @cancel-scan="cancelScan"
       @refresh="refresh"
       @update:filter="onFilterInput"
       @update:view="view = $event === 'search' ? 'list' : $event"
-      @export="exportCsv"
       @search-global="runGlobalSearch"
+      @command="openPalette"
+      @export="exportCsv"
       @up="goUp"
       @back="goBack"
       @forward="goForward"
+      @browse="browse"
+      @snapshot="saveSnapshot(currentPath)"
+      @settings="openSettings"
+      @mcp-config="openMcpConfig"
+      @diagnostics="showDiagnostics"
+      @about="aboutOpen = true"
+      @admin="restartAsAdmin"
+      @cycle-theme="cycleTheme"
     />
 
     <div v-if="loading && (scanPhase.message || scanPhase.phase)" class="scan-strip">
       <span class="dot warn" />
       <span>{{ scanPhase.message || scanPhase.phase }}</span>
       <span class="track">
-        <i :class="{ indet: typeof scanPhase.progress !== 'number' }" :style="typeof scanPhase.progress === 'number' ? { width: Math.min(100, Math.max(2, scanPhase.progress * 100)) + '%' } : {}" />
+        <i
+          :class="{ indet: typeof scanPhase.progress !== 'number' }"
+          :style="typeof scanPhase.progress === 'number' ? { width: Math.min(100, Math.max(2, scanPhase.progress * 100)) + '%' } : {}"
+        />
       </span>
-      <button class="btn ghost" style="height:18px" @click="cancelScan">取消</button>
+      <button class="btn ghost sm" @click="cancelScan">取消</button>
     </div>
 
-    <div class="fd-body" :class="{ 'tree-collapsed': !treeVisible, 'panel-collapsed': !panelVisible }">
+    <div class="fd-body" :class="{ 'no-tree': !treeVisible, 'no-panel': !panelVisible }">
       <IconRail
         :main-view="mainView"
         :watching="watchOn"
@@ -1173,11 +1268,12 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
         :watch-pending="watchPending"
         :tree-visible="treeVisible"
         :panel-visible="panelVisible"
+        :theme="themeMode"
         @update:main-view="mainView = $event"
-        @command="paletteOpen = true"
         @toggle-watch="toggleWatch"
         @toggle-tree="treeVisible = !treeVisible"
         @toggle-panel="panelVisible = !panelVisible"
+        @cycle-theme="cycleTheme"
         @settings="openSettings"
       />
 
@@ -1193,8 +1289,6 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       />
 
       <div class="main-col">
-        <!-- 监听变更提示条：后端只发事件、不重扫；是否回顾由用户点"刷新"决定。
-             它挂在主区域顶部（表头位置），三种主视图都能看到。 -->
         <div v-if="watchChanges || watchStream.length" class="watch-strip">
           <span class="dot warn" />
           <b>{{ watchChanges ? (watchChanges.fallback ? '可能有变更' : '目录有变更') : '监听流水' }}</b>
@@ -1202,23 +1296,21 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
             新增 {{ watchChanges.added }} · 删除 {{ watchChanges.removed }} · 修改 {{ watchChanges.modified }}
           </span>
           <span v-if="watchChanges && watchChanges.fallback" class="section-note">
-            有一轮变更只能判定"可能变了"（非管理员回退为 mtime 轮询）
+            有一轮变更只能判定「可能变了」（非管理员回退为 mtime 轮询）
           </span>
           <span v-if="watchChanges && watchAtLabel" class="section-note">{{ watchAtLabel }}</span>
           <span class="spacer" />
-          <!-- 流水是浮层，这条入口常驻（忽略提示后也还能翻记录），但默认不展开、不占高度 -->
           <button
             v-if="watchStream.length"
-            class="btn ghost stream-btn"
+            class="btn ghost sm"
             :class="{ on: watchPanelOpen }"
             :title="watchPanelOpen ? '收起变更流水（Esc）' : '展开变更流水：最近 ' + watchStream.length + ' 条'"
             @click="watchPanelOpen = !watchPanelOpen"
           >
-            <Icon name="diff" :size="12" /><span class="lbl">变更流水</span>
-            <span class="badge warn">{{ watchStream.length }}</span>
+            <Icon name="diff" :size="12" />变更流水<span class="badge warn">{{ watchStream.length }}</span>
           </button>
-          <button v-if="watchChanges" class="btn" title="重新读取当前目录（只有点这里才会重扫）" @click="applyWatchRefresh">刷新</button>
-          <button v-if="watchChanges" class="btn ghost" title="只忽略这条提示，不重新扫描" @click="dismissWatchChanges">忽略</button>
+          <button v-if="watchChanges" class="btn sm" title="重新读取当前目录（只有点这里才会重扫）" @click="applyWatchRefresh">刷新</button>
+          <button v-if="watchChanges" class="btn ghost sm" title="只忽略这条提示，不重新扫描" @click="dismissWatchChanges">忽略</button>
         </div>
 
         <ChangeStream
@@ -1269,6 +1361,10 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
             :page-size="pageSize"
             :filter="filter"
             :selected-path="selectedItem?.path || ''"
+            :delta-map="deltaMap"
+            :delta-days="DELTA_DAYS"
+            :show-hints="settings.appearance.hintPills"
+            :show-delta="settings.files.showDelta"
             @sort="onSort"
             @select="selectedItem = $event"
             @open="openItem"
@@ -1278,8 +1374,7 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
             @up="goUp"
           />
 
-          <!-- 热图只是文件视图内部的显示方式，主视图仍然是"文件" -->
-          <div v-else class="table-wrap" style="padding:10px;overflow:auto">
+          <div v-else style="flex:1;min-height:0;display:flex;flex-direction:column">
             <Treemap :items="items" :total="totalSize" @navigate="navigate" />
           </div>
         </template>
@@ -1314,12 +1409,16 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
         :snapshot-count="snapshotCount"
         :items="items"
         :total-size="totalSize"
+        :total-items="totalItems"
+        :file-count="fileCount"
+        :dir-count="dirCount"
         :current-path="currentPath"
         @update:tab="panelTab = $event"
+        @close="panelVisible = false"
         @open="openItem"
         @copy="copyText"
         @search-here="searchHere"
-        @duplicates="panelTab = 'dupes'; panelVisible = true"
+        @duplicates="mainView = 'reclaim'"
         @snapshot="saveSnapshot"
         @refresh="loadPage"
       />
@@ -1370,111 +1469,61 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       <pre class="mono-block">{{ diagnosticsText }}</pre>
     </UiModal>
 
-    <UiModal :open="aboutOpen" title="关于 FlashDir" width="560px" @close="aboutOpen = false">
-      <div style="display:flex;gap:12px;align-items:flex-start">
-        <svg viewBox="0 0 24 24" width="30" height="30" fill="none" stroke="currentColor" stroke-width="1.6"
-             stroke-linecap="round" stroke-linejoin="round"
-             style="color:var(--accent);flex:0 0 auto" aria-label="FlashDir" role="img">
-          <path d="M13.32 8.15L10 8.15L8.4 6.35L3 6.35L3 19.35A2 2 0 0 0 5 21.35L19 21.35A2 2 0 0 0 21 19.35L21 12.55L19.82 11.37" />
-          <path d="M17.93 2.65L13.66 10.09L16.37 9.86L15.91 15.48L20.28 7.71L17.57 7.94Z" />
-        </svg>
+    <UiModal :open="aboutOpen" title="关于 FlashDir" width="580px" @close="aboutOpen = false">
+      <div style="display:flex;gap:14px;align-items:flex-start">
+        <span style="color:var(--accent-text);flex:0 0 auto"><Icon name="mark" :size="30" /></span>
         <div>
-          <div style="font-weight:600;margin-bottom:4px">FlashDir 3.5.4 · 磁盘可观测性</div>
+          <div style="font-weight:600;font-size:var(--fs-md);margin-bottom:6px">FlashDir 3.5.4 · 磁盘可观测性</div>
           <p class="section-note" style="margin:0 0 8px">
-            NTFS `$MFT` 直读扫描、USN 增量刷新、目录级历史（这段时间哪些文件夹变大 / 变小）、
+            NTFS MFT 直读扫描、USN 增量刷新、目录级历史（这段时间哪些文件夹变大 / 变小）、
             实时变更监听（落到具体文件）、跨盘全局搜索、文件级快照对比、重复文件检测、
             18 类开发缓存识别，以及给 AI 客户端用的 MCP 端点。
           </p>
           <p class="section-note" style="margin:0 0 8px">
-            扫描与索引全程只读，不修改、不删除任何文件；所有数据只存在本机 `~/.flashdir`，无遥测、无上传。
+            扫描与索引全程只读，不修改、不删除任何文件；所有数据只存在本机 ~/.flashdir，无遥测、无上传。
           </p>
           <div class="section-note">
             快捷键：<kbd>Ctrl</kbd>+<kbd>K</kbd> 命令与文件搜索 ·
             <kbd>Ctrl</kbd>+<kbd>F</kbd> 过滤 ·
             <kbd>F5</kbd> 增量刷新 ·
             <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> 强制全量 ·
-            <kbd>Ctrl</kbd>+<kbd>B</kbd> 右栏 · <kbd>Ctrl</kbd>+<kbd>J</kbd> 目录树 · <kbd>Ctrl</kbd>+<kbd>I</kbd> 检查 ·
-            <kbd>Ctrl</kbd>+<kbd>1..3</kbd> 主视图 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1..6</kbd> 右栏标签
+            <kbd>Ctrl</kbd>+<kbd>B</kbd> 检查器 · <kbd>Ctrl</kbd>+<kbd>J</kbd> 目录树 · <kbd>Ctrl</kbd>+<kbd>I</kbd> 检查 ·
+            <kbd>Ctrl</kbd>+<kbd>1..3</kbd> 主视图 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1..6</kbd> 检查器 / 视图
           </div>
         </div>
       </div>
     </UiModal>
 
-    <UiModal :open="settingsOpen" title="设置" width="640px" @close="settingsOpen = false">
-      <div class="insp-h" style="margin-top:0">MCP 端点（供 Claude Desktop / Cursor 等 AI 客户端接入）</div>
-      <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
-        <label style="display:flex;align-items:center;gap:6px;cursor:pointer">
-          <input
-            type="checkbox"
-            :checked="!!mcpSettings?.enabled"
-            :disabled="mcpApplying"
-            @change="applyMcpSettings({ enabled: $event.target.checked })"
-          />
-          启用本机端点
-        </label>
-        <span class="section-note">关闭后不再监听任何端口（已有连接会被断开）</span>
-      </div>
-      <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
-        <span class="section-note">端口</span>
-        <input
-          class="mono"
-          type="number"
-          min="1024"
-          max="65535"
-          v-model.number="mcpPortDraft"
-          style="width:96px;height:24px;background:var(--bg-0);border:1px solid var(--bd-0);border-radius:3px;color:var(--tx-0);padding:0 6px"
-        />
-        <button class="btn" :disabled="mcpApplying" @click="applyMcpSettings({ port: Number(mcpPortDraft) })">
-          <span v-if="mcpApplying" class="spinner" />应用端口
-        </button>
-        <span class="section-note">1024-65535；被占用时自动顺延</span>
-      </div>
-      <dl class="kv">
-        <dt>当前地址</dt>
-        <dd :title="mcpSettings?.url">{{ mcpSettings?.url || '—' }}</dd>
-        <dt>运行状态</dt>
-        <dd>
-          <template v-if="mcpSettings?.endpoint">
-            监听中 · 127.0.0.1:{{ mcpSettings.endpoint.port }}（PID {{ mcpSettings.endpoint.pid }}）
-          </template>
-          <template v-else>未监听</template>
-        </dd>
-        <dt>客户端</dt>
-        <dd>{{ mcpSettings?.status?.client || '未连接' }} · 累计调用 {{ mcpSettings?.status?.calls ?? 0 }} 次</dd>
-      </dl>
-      <div class="chips" style="margin-top:8px">
-        <span class="chip" @click="copyText(mcpSettings?.url || '')"><Icon name="copy" />复制地址</span>
-        <span class="chip" @click="settingsOpen = false; openMcpConfig()"><Icon name="dev" />查看接入配置</span>
-        <span class="chip" @click="settingsOpen = false">关闭</span>
-      </div>
-      <div class="section-note" style="margin-top:10px">
-        修改后约 1 秒内生效，无需重启桌面端；设置保存在
-        <span class="mono">~/.flashdir/mcp-settings.json</span>。
-      </div>
-    </UiModal>
+    <UiModal :open="settingsOpen" title="设置" width="860px" @close="settingsOpen = false">
+  <SettingsPanel
+    @open-mcp-config="settingsOpen = false; openMcpConfig()"
+    @copy="copyText"
+    @mcp-changed="loadMcpStatus"
+  />
+</UiModal>
 
     <UiModal :open="mcpConfigOpen" title="MCP：让 AI 客户端接入 FlashDir" width="760px" @close="mcpConfigOpen = false">
       <div class="section-note" style="line-height:1.9">
         加到 <b>Claude Desktop</b>（<span class="mono">%APPDATA%\Claude\claude_desktop_config.json</span>）
         或 <b>Cursor</b>（<span class="mono">~/.cursor/mcp.json</span>）后重启客户端。
-        两种方式都**复用桌面端的索引与扫描缓存**，并继承它的管理员权限（MFT 直读）。
+        两种方式都复用桌面端的索引与扫描缓存，并继承它的管理员权限（MFT 直读）。
       </div>
 
-      <div class="insp-h">方式一：HTTP 地址（推荐 · 端口固定，配置跨机器一致）</div>
+      <div class="label" style="margin:var(--s-4) 0 var(--s-2)">方式一：HTTP 地址（推荐 · 端口固定，配置跨机器一致）</div>
       <pre class="mono-block" style="max-height:150px">{{ mcpConfigHttp }}</pre>
       <div class="chips">
-        <span class="chip" @click="copyText(mcpConfigHttp)"><Icon name="copy" />复制 HTTP 配置</span>
-        <span class="chip" @click="copyText(mcpUrl)"><Icon name="copy" />只复制地址</span>
+        <button class="chip" @click="copyText(mcpConfigHttp)"><Icon name="copy" :size="13" />复制 HTTP 配置</button>
+        <button class="chip" @click="copyText(mcpUrl)"><Icon name="copy" :size="13" />只复制地址</button>
       </div>
 
-      <div class="insp-h">方式二：stdio 命令（兼容只支持 command 的 Host）</div>
+      <div class="label" style="margin:var(--s-4) 0 var(--s-2)">方式二：stdio 命令（兼容只支持 command 的 Host）</div>
       <pre class="mono-block" style="max-height:170px">{{ mcpConfigStdio }}</pre>
       <div class="chips">
-        <span class="chip" @click="copyText(mcpConfigStdio)"><Icon name="copy" />复制 stdio 配置</span>
-        <span class="chip" @click="mcpConfigOpen = false">关闭</span>
+        <button class="chip" @click="copyText(mcpConfigStdio)"><Icon name="copy" :size="13" />复制 stdio 配置</button>
+        <button class="chip" @click="mcpConfigOpen = false">关闭</button>
       </div>
 
-      <div class="section-note" style="margin-top:10px">
+      <div class="section-note" style="margin-top:var(--s-3)">
         13 个工具：list_volumes · search_files · scan_directory · list_directory ·
         find_large_files · find_duplicates · analyze_dev_cache · list_snapshots ·
         compare_snapshots · disk_usage_trend · cache_stats · diagnostics（以上只读）·
@@ -1487,31 +1536,23 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       </div>
     </UiModal>
 
-        <!-- 右下角索引进度：构建/载入中显示进度，增量窗口失效时提示重建 -->
-        <div v-if="showIndexCard" class="idx-card">
-          <template v-if="indexBusy">
-            <div class="idx-row">
-              <span class="dot warn" />
-              <b>索引构建中</b>
-              <span class="idx-dim">{{ indexProgressText }}</span>
-            </div>
-            <div class="idx-track"><i /></div>
-            <div class="idx-dim">构建期间搜索仍可用（结果为已索引部分）</div>
-        <div class="idx-dim">重建约需数秒；完成后索引会持续增量跟随</div>
-          </template>
-          <template v-else>
-            <div class="idx-row">
-              <span class="dot warn" />
-              <b>索引可能不完整</b>
-              <span class="idx-dim">{{ indexStaleDrives.join("、") }} 盘有未纳入索引的历史变更</span>
-            </div>
-            <div class="idx-actions">
-              <button class="btn" @click="indexAction">重建索引</button>
-              <button class="btn ghost" @click="syncIndexNow">立即同步</button>
-              <button class="btn ghost" title="暂时关闭本提示；该盘再次出现未纳入索引的变更时会重新提示" @click="dismissIndexCard">关闭</button>
-            </div>
-          </template>
+    <div v-if="showIndexCard" class="idx-card">
+      <template v-if="indexBusy">
+        <div class="idx-row"><span class="dot warn" /><b>索引构建中</b><span class="idx-dim">{{ indexProgressText }}</span></div>
+        <div class="idx-track"><i /></div>
+        <div class="idx-dim">构建期间搜索仍可用（结果为已索引部分）</div>
+      </template>
+      <template v-else>
+        <div class="idx-row"><span class="dot warn" /><b>索引可能不完整</b></div>
+        <div class="idx-dim">{{ indexStaleDrives.join('、') }} 盘有未纳入索引的历史变更</div>
+        <div class="idx-actions">
+          <button class="btn sm" @click="indexAction">重建索引</button>
+          <button class="btn ghost sm" @click="syncIndexNow">立即同步</button>
+          <button class="btn ghost sm" @click="dismissIndexCard">关闭</button>
         </div>
+      </template>
+    </div>
+
     <Toasts />
   </div>
 </template>

@@ -2,8 +2,10 @@
 import { ref, computed, watch, onMounted } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
+import Sparkline from './Sparkline.vue'
 import { formatSize, formatSizeCompact, formatDateTime, formatError, normalizePath } from '../utils/format.js'
 import { useToasts } from '../composables/useToasts.js'
+import { settings } from '../composables/useSettings.js'
 
 /* 主区域的"增长"视图：目录级时间轴。
    上一轮这里是文件级 diff（新增/删除/修改的文件）。但"这一个月里哪些文件夹变大了"的答案，
@@ -31,7 +33,7 @@ const RETENTION_NOTE = '目录级快照默认保留 30 天'
 /* ── 时间范围 ─────────────────────────────────────────────
    dir_history_list 只接受"天数"，所以"自定义"落成一个天数输入，而不是假日期选择器：
    契约里没有日期两端，界面就不能承诺一个后端给不出的范围。 */
-const rangeMode = ref(String(DEFAULT_RANGE_DAYS))
+const rangeMode = ref(String(settings.growth.range))
 const customInput = ref(DEFAULT_RANGE_DAYS)
 const customApplied = ref(DEFAULT_RANGE_DAYS)
 const isCustom = computed(() => rangeMode.value === 'custom')
@@ -414,451 +416,281 @@ async function openPath(p) {
     toasts.err('打开失败：' + formatError(e))
   }
 }
+
+/* ── 视图层派生值（不改逻辑）：两段榜同屏显示 + 趋势线 ─────────────── */
+const grownRows = computed(() => scopeRows(diff.value?.grown))
+const shrunkRows = computed(() => scopeRows(diff.value?.shrunk))
+const rankMaxAll = computed(
+  () => grownRows.value.concat(shrunkRows.value).reduce((m, d) => Math.max(m, Math.abs(d.delta || 0)), 0) || 1
+)
+const trendValues = computed(() => snaps.value.map((s) => s.totalSize))
+function fmtDay(ts) {
+  if (!ts) return '—'
+  const d = new Date(ts * 1000)
+  return (d.getMonth() + 1) + '月' + d.getDate() + '日'
+}
 </script>
 
 <template>
-  <div class="gv">
-    <div class="gv-head">
-      <Icon name="up" :size="14" />
-      <b>增长</b>
-      <span class="section-note gv-path" :title="currentPath">{{ currentPath || '未选择目录' }}</span>
-
-      <div class="seg gv-range" title="选范围内最早的一份与最新的一份做目录对比">
-        <button v-for="d in RANGE_PRESETS" :key="d" :class="{ on: rangeMode === String(d) }" @click="rangeMode = String(d)">
-          {{ d }} 天
+  <div class="view gv">
+    <div class="scroll-view">
+      <div class="view-head">
+        <h2>增长</h2>
+        <span class="path" :title="currentPath">{{ currentPath || '未选择目录' }}</span>
+        <span class="sp"></span>
+        <div class="seg" role="group" aria-label="时间范围">
+          <button v-for="d in RANGE_PRESETS" :key="d" :class="{ on: rangeMode === String(d) }" @click="rangeMode = String(d)">{{ d }} 天</button>
+          <button :class="{ on: isCustom }" @click="rangeMode = 'custom'">自定义</button>
+        </div>
+        <span v-if="isCustom" class="gv-custom">
+          <input type="number" min="1" max="3650" v-model.number="customInput" title="1–3650 天" @keydown.enter.prevent="applyCustom" @blur="applyCustom" />
+          <span class="section-note">天</span>
+          <button class="btn ghost sm" @click="applyCustom">应用</button>
+        </span>
+        <button class="btn primary" :disabled="capturing || !currentPath" title="手动记录一份目录级快照" @click="captureNow">
+          <span v-if="capturing" class="spinner" /><Icon v-else name="clock" :size="14" />记录快照
         </button>
-        <button :class="{ on: isCustom }" @click="rangeMode = 'custom'">自定义</button>
+        <button class="ibtn" :disabled="loading || diffing || !currentPath" title="重新读取目录快照并对比" @click="reload"><Icon name="refresh" /></button>
       </div>
-      <span v-if="isCustom" class="gv-custom">
-        <input
-          class="mono"
-          type="number"
-          min="1"
-          max="3650"
-          v-model.number="customInput"
-          title="1-3650 天"
-          @keydown.enter.prevent="applyCustom"
-          @blur="applyCustom"
-        />
-        <span class="section-note">天</span>
-        <button class="btn ghost gv-mini" @click="applyCustom">应用</button>
-      </span>
 
-      <span class="spacer" />
-      <button
-        class="btn primary"
-        :disabled="capturing || !currentPath"
-        title="手动记录一份目录级快照（dir_history_capture），下一次记录/扫描就能对比出目录变化"
-        @click="captureNow"
-      >
-        <span v-if="capturing" class="spinner" />记录一次快照
-      </button>
-      <button class="btn" :disabled="loading || diffing || !currentPath" title="重新读取目录快照并对比" @click="reload">
-        <span v-if="loading" class="spinner" />刷新
-      </button>
-      <span class="section-note gv-meta">
-        <template v-if="snaps.length">范围内 {{ snaps.length }} 份快照</template>
-        <template v-else-if="allSnaps.length">范围内无快照 · 最近一份 {{ formatDateTime(newestStored?.scanTime) }}</template>
-        <template v-else>暂无目录快照</template>
-      </span>
-    </div>
-
-    <div v-if="!currentPath" class="gv-empty">
-      <Icon name="folder" :size="26" />
-      <div class="t">先扫描一个目录</div>
-      <div class="hint">增长视图拿"历史快照"和"现在的扫描结果"做对比，所以要先有目录的结果。</div>
-    </div>
-
-    <div v-else-if="loading" class="gv-loading">
-      <span class="spinner" /><span class="section-note">正在读取目录快照…</span>
-    </div>
-
-    <div v-else-if="listError" class="gv-empty">
-      <Icon name="warn" :size="26" />
-      <div class="t">读取目录快照失败</div>
-      <div class="hint">{{ listError }}</div>
-      <div class="gv-empty-actions">
-        <button class="btn" @click="reload">重试</button>
-        <button class="btn ghost" @click="captureNow">立即记录</button>
+      <div v-if="!currentPath" class="empty">
+        <Icon name="folder" :size="26" />
+        <span class="t">先扫描一个目录</span>
+        <span class="hint">增长视图拿「历史快照」和「现在的扫描结果」做对比，所以要先有目录的结果。</span>
       </div>
-    </div>
 
-    <!-- 0 份：讲清楚为什么没有，并给"立即记录" -->
-    <div v-else-if="!snaps.length" class="gv-empty">
-      <Icon name="clock" :size="26" />
-      <div class="t">{{ newestStored ? '最近 ' + rangeDays + ' 天没有目录快照' : '这个目录还没有目录快照' }}</div>
-      <div class="hint">
-        <template v-if="newestStored">
-          这个目录有 {{ allSnaps.length }} 份快照，但都在所选时间范围之外（最近一份 {{ formatDateTime(newestStored.scanTime) }}）。
-          {{ RETENTION_NOTE }}；把范围放宽，或记录一份新的。
-        </template>
-        <template v-else>
-          没有可对比的记录，通常是：这个目录还没扫描/记录过，或者快照已经超出保留期被清理。
-          先记录一份，之后每次扫描或记录都能比出「哪些目录变大了、哪些消失了」。
-        </template>
+      <div v-else-if="loading" class="empty">
+        <span class="spinner" /><span class="t">正在读取目录快照…</span>
       </div>
-      <div class="gv-empty-actions">
-        <button class="btn primary" :disabled="capturing" @click="captureNow">
-          <span v-if="capturing" class="spinner" />立即记录
-        </button>
-        <button v-if="newestStored" class="btn" title="把时间范围放宽到 3650 天（全部历史）" @click="useAllHistory">按全部历史对比</button>
-        <button class="btn ghost" @click="emit('refresh')">重新扫描</button>
-      </div>
-      <div v-if="newestStored" class="section-note">范围：{{ rangeDays }} 天 · 库里最后一份：{{ formatSize(newestStored.totalSize) }}</div>
-    </div>
 
-    <!-- 1 份：差一次记录就能对比 -->
-    <div v-else-if="!pairReady" class="gv-empty">
-      <Icon name="clock" :size="26" />
-      <div class="t">只有 1 份快照，还不能对比</div>
-      <div class="hint">
-        目录级对比要"范围内起点 + 终点"两份：再跑一次扫描，或现在记录一份，就能看到这段时间里
-        哪些目录变大了、哪些变小了、哪些是新出现的。
-      </div>
-      <div class="gv-empty-actions">
-        <button class="btn primary" :disabled="capturing" @click="captureNow">
-          <span v-if="capturing" class="spinner" />记录一次快照
-        </button>
-        <button class="btn" @click="emit('refresh')">重新扫描</button>
-      </div>
-      <dl class="kv gv-snapinfo">
-        <dt>这份记录于</dt>
-        <dd>{{ formatDateTime(singleSnap?.scanTime) }}</dd>
-        <dt>总量</dt>
-        <dd>{{ formatSize(singleSnap?.totalSize || 0) }}</dd>
-        <dt>目录 / 文件</dt>
-        <dd>{{ (singleSnap?.dirCount || 0).toLocaleString() }} / {{ (singleSnap?.fileCount || 0).toLocaleString() }}</dd>
-      </dl>
-    </div>
-
-    <template v-else>
-      <div class="gv-kpis">
-        <div class="kpi">
-          <div class="lbl">起点快照</div>
-          <div class="v mono">{{ formatSize(diff?.fromTotalSize ?? fromSnap?.totalSize ?? 0) }}</div>
-          <div class="sub">{{ formatDateTime(diff?.fromTime ?? fromSnap?.scanTime) }} · {{ (diff?.dirCountFrom ?? fromSnap?.dirCount ?? 0).toLocaleString() }} 个目录</div>
-        </div>
-        <div class="kpi">
-          <div class="lbl">终点快照</div>
-          <div class="v mono">{{ formatSize(diff?.toTotalSize ?? toSnap?.totalSize ?? 0) }}</div>
-          <div class="sub">{{ formatDateTime(diff?.toTime ?? toSnap?.scanTime) }} · {{ (diff?.dirCountTo ?? toSnap?.dirCount ?? 0).toLocaleString() }} 个目录</div>
-        </div>
-        <div class="kpi net" :class="{ up: netChange > 0, down: netChange < 0 }">
-          <div class="lbl">净变化 · {{ rangeDays }} 天</div>
-          <div class="v mono">{{ signed(netChange) }}</div>
-          <div class="sub">{{ netPercent > 0 ? '+' : '' }}{{ netPercent.toFixed(1) }}%</div>
-        </div>
-        <div class="kpi">
-          <div class="lbl">目录数变化</div>
-          <div class="v mono">{{ dirCountDelta > 0 ? '+' : '' }}{{ dirCountDelta.toLocaleString() }}</div>
-          <div class="sub"><span class="c-bad">+{{ addedTotal }}</span> 新增 · <span class="c-ok">-{{ removedTotal }}</span> 消失</div>
+      <div v-else-if="listError" class="empty">
+        <Icon name="warn" :size="26" />
+        <span class="t">读取目录快照失败</span>
+        <span class="hint">{{ listError }}</span>
+        <div class="chips">
+          <button class="btn" @click="reload">重试</button>
+          <button class="btn ghost" @click="captureNow">立即记录</button>
         </div>
       </div>
 
-      <div v-if="diffError" class="gv-note">
-        <Icon name="warn" :size="12" />
-        <span>没能做目录对比：{{ diffError }}</span>
+      <div v-else-if="!snaps.length" class="empty">
+        <Icon name="clock" :size="26" />
+        <span class="t">{{ newestStored ? '最近 ' + rangeDays + ' 天没有目录快照' : '这个目录还没有目录快照' }}</span>
+        <span class="hint">
+          <template v-if="newestStored">
+            这个目录有 {{ allSnaps.length }} 份快照，但都在所选范围之外（最近一份 {{ formatDateTime(newestStored.scanTime) }}）。
+            {{ RETENTION_NOTE }}；把范围放宽，或记录一份新的。
+          </template>
+          <template v-else>
+            没有可对比的记录。先记录一份，之后每次扫描或记录都能比出「哪些目录变大了、哪些消失了」。
+          </template>
+        </span>
+        <div class="chips">
+          <button class="btn primary" :disabled="capturing" @click="captureNow">
+            <span v-if="capturing" class="spinner" />立即记录
+          </button>
+          <button v-if="newestStored" class="btn" title="把时间范围放宽到 3650 天（全部历史）" @click="useAllHistory">按全部历史对比</button>
+          <button class="btn ghost" @click="emit('refresh')">重新扫描</button>
+        </div>
+        <div v-if="newestStored" class="section-note">范围：{{ rangeDays }} 天 · 库里最后一份：{{ formatSize(newestStored.totalSize) }}</div>
       </div>
 
-      <div v-if="diffing && !diff" class="gv-loading"><span class="spinner" /><span class="section-note">正在对比这两份快照…</span></div>
+      <div v-else-if="!pairReady" class="empty">
+        <Icon name="clock" :size="26" />
+        <span class="t">只有 1 份快照，还不能对比</span>
+        <span class="hint">目录级对比要「范围内起点 + 终点」两份：再跑一次扫描，或现在记录一份，就能看到这段时间里哪些目录变大了、哪些变小了。</span>
+        <div class="chips">
+          <button class="btn primary" :disabled="capturing" @click="captureNow"><span v-if="capturing" class="spinner" />记录一次快照</button>
+          <button class="btn" @click="emit('refresh')">重新扫描</button>
+        </div>
+        <dl class="kv" style="margin-top:var(--s-3);text-align:left">
+          <dt>记录于</dt><dd>{{ formatDateTime(singleSnap?.scanTime) }}</dd>
+          <dt>总量</dt><dd>{{ formatSize(singleSnap?.totalSize || 0) }}</dd>
+          <dt>目录 / 文件</dt><dd>{{ (singleSnap?.dirCount || 0).toLocaleString() }} / {{ (singleSnap?.fileCount || 0).toLocaleString() }}</dd>
+        </dl>
+      </div>
 
-      <div v-else-if="diff" class="gv-grid">
-        <div class="card gv-rank">
-          <div class="gv-rank-head">
-            <h4>目录变化榜</h4>
-            <div class="seg gv-dirseg">
-              <button :class="{ on: listDir === 'grown' }" @click="listDir = 'grown'">变大 {{ grownTotal }}</button>
-              <button :class="{ on: listDir === 'shrunk' }" @click="listDir = 'shrunk'">变小 {{ shrunkTotal }}</button>
+      <template v-else>
+        <div class="hero-card" :class="netChange >= 0 ? 'up' : 'down'">
+          <div>
+            <div class="label">净变化 · {{ rangeDays }} 天</div>
+            <div class="hero-num" :class="netChange >= 0 ? 'up' : 'down'" style="margin-top:8px">
+              <b>{{ signed(netChange) }}</b>
             </div>
-            <span class="section-note gv-rank-note">{{ drillRoot ? '对比根：' + midEllipsis(drillRoot, 44) : '相对当前根 · 按 |Δ| 降序' }}</span>
-            <span class="spacer" />
-            <template v-if="drillRoot">
-              <button class="btn ghost gv-mini" title="在当前根下扫描这个目录" @click="gotoDrill">跳到该目录</button>
-              <button class="btn ghost gv-mini" @click="resetDrill">返回全量</button>
-            </template>
-          </div>
-
-          <div class="rank-body">
-            <div v-if="!rankRows.length" class="section-note rank-empty">
-              <template v-if="drillRoot">
-                这个目录下没有{{ listDir === 'grown' ? '变大' : '变小' }}的条目：变化可能落在它的子目录之外，点「返回全量」看看。
-              </template>
-              <template v-else-if="listDir === 'grown'">
-                这段时间没有目录变大——变化可能都发生在文件上（展开右侧「文件级明细」按文件看）。
-              </template>
-              <template v-else>这段时间没有目录变小。</template>
+            <div class="sub">
+              {{ formatSize(diff?.fromTotalSize ?? fromSnap?.totalSize ?? 0) }} →
+              {{ formatSize(diff?.toTotalSize ?? toSnap?.totalSize ?? 0) }}
+              <span class="muted">· {{ netPercent > 0 ? '+' : '' }}{{ netPercent.toFixed(1) }}%</span>
             </div>
-            <div v-else class="rank-rows">
-              <div v-for="d in rankRows" :key="d.p" class="rankrow" :title="d.p + '\n点击：把这里设为新的对比根'" @click="drillInto(d)">
-                <Icon name="folder" :size="12" />
-                <span class="rel mono" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
-                <span class="badge mono" :class="d.delta > 0 ? 'bad' : 'ok'">{{ signedCompact(d.delta) }}</span>
-                <span class="track"><i :class="listDir" :style="{ width: (Math.abs(d.delta) / rankMax) * 100 + '%' }" /></span>
-                <span class="sizes mono">{{ formatSizeCompact(d.fromSize) }} → {{ formatSizeCompact(d.toSize) }}</span>
-              </div>
+            <div class="stats">
+              <div class="stat"><div class="k">目录数</div><div class="v">{{ dirCountDelta > 0 ? '+' : '' }}{{ dirCountDelta.toLocaleString() }}</div></div>
+              <div class="stat"><div class="k">变大</div><div class="v up">{{ grownTotal }}</div></div>
+              <div class="stat"><div class="k">变小</div><div class="v down">{{ shrunkTotal }}</div></div>
             </div>
           </div>
-
-          <div class="rank-foot">
-            <span class="section-note">
-              <template v-if="drillRoot">对比根内 {{ rankRows.length }} 条（共 {{ listDir === 'grown' ? grownTotal : shrunkTotal }} 条）</template>
-              <template v-else>共 {{ listDir === 'grown' ? grownTotal : shrunkTotal }} 条</template>
-              · 上限 {{ limit }}
-            </span>
-            <span class="spacer" />
-            <button v-if="canLoadMore" class="btn ghost gv-mini" :disabled="diffing" @click="loadMore">
-              加载更多（到 {{ DIFF_LIMIT_MAX }}）
-            </button>
+          <div style="min-width:0">
+            <Sparkline :values="trendValues" tone="auto" mark :pad="18" />
+            <div class="spark-axis">
+              <span>{{ fmtDay(fromSnap?.scanTime) }}</span>
+              <span>{{ fmtDay(toSnap?.scanTime) }}</span>
+            </div>
           </div>
         </div>
 
-        <div class="gv-side">
-          <div class="card gv-coll">
-            <div class="gv-coll-head" @click="addedOpen = !addedOpen">
-              <Icon :name="addedOpen ? 'down' : 'right'" :size="10" />
-              <b>新增目录</b>
-              <span class="badge bad">{{ addedRows.length }}</span>
-              <span class="section-note">这次才出现</span>
-            </div>
-            <div v-if="addedOpen" class="coll-body">
-              <div v-if="!addedRows.length" class="section-note coll-empty">这段时间没有新出现的目录。</div>
-              <div v-for="d in addedRows" :key="'a' + d.p" class="side-row" :title="d.p + '\n点击：把这里设为新的对比根'" @click="drillInto(d)">
-                <span class="k c-bad mono">+{{ formatSizeCompact(d.toSize || d.delta) }}</span>
-                <Icon name="folder" :size="11" />
-                <span class="rel mono" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+        <div v-if="diffError" class="note warn"><Icon name="warn" :size="14" />没能做目录对比：{{ diffError }}</div>
+        <div v-if="diffing && !diff" class="empty" style="min-height:120px"><span class="spinner" /><span class="t">正在对比这两份快照…</span></div>
+
+        <div v-else-if="diff" class="gv-grid">
+          <div class="card">
+            <div class="rank-sec">
+              <h4>
+                <Icon name="trend" :size="14" />变大
+                <span class="pill up">{{ grownTotal }}</span>
+                <span class="sp"></span>
+                <span class="section-note" v-if="drillRoot">对比根：{{ midEllipsis(drillRoot, 40) }}</span>
+                <template v-if="drillRoot">
+                  <button class="btn ghost sm" title="在当前根下扫描这个目录" @click="gotoDrill">跳到该目录</button>
+                  <button class="btn ghost sm" @click="resetDrill">返回全量</button>
+                </template>
+              </h4>
+              <div v-if="!grownRows.length" class="section-note" style="padding:2px 0">
+                <template v-if="drillRoot">这个目录下没有变大的条目：变化可能落在它的子目录之外，点「返回全量」看看。</template>
+                <template v-else>这段时间没有目录变大——变化可能都发生在文件上（展开右侧「文件级明细」按文件看）。</template>
               </div>
+              <div
+                v-for="d in grownRows"
+                :key="'g' + d.p"
+                class="rankrow"
+                :title="d.p + '\n点击：把这里设为新的对比根'"
+                @click="drillInto(d)"
+              >
+                <Icon name="folder" :size="14" />
+                <span class="rel" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                <span class="dv"><i class="grown" :style="{ width: (Math.abs(d.delta) / rankMaxAll) * 50 + '%' }" /></span>
+                <span class="d up">{{ signedCompact(d.delta) }}</span>
+                <span class="sizes">{{ formatSize(d.fromSize) }} → {{ formatSize(d.toSize) }}</span>
+              </div>
+            </div>
+
+            <div class="rank-sec">
+              <h4><Icon name="recycle" :size="14" />变小 <span class="pill down">{{ shrunkTotal }}</span></h4>
+              <div v-if="!shrunkRows.length" class="section-note" style="padding:2px 0">这段时间没有目录变小。</div>
+              <div
+                v-for="d in shrunkRows"
+                :key="'s' + d.p"
+                class="rankrow"
+                :title="d.p + '\n点击：把这里设为新的对比根'"
+                @click="drillInto(d)"
+              >
+                <Icon name="folder" :size="14" />
+                <span class="rel" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                <span class="dv"><i class="shrunk" :style="{ width: (Math.abs(d.delta) / rankMaxAll) * 50 + '%' }" /></span>
+                <span class="d down">{{ signedCompact(d.delta) }}</span>
+                <span class="sizes">{{ formatSize(d.fromSize) }} → {{ formatSize(d.toSize) }}</span>
+              </div>
+            </div>
+
+            <div class="tfoot" style="border-top:1px solid var(--line);margin-top:var(--s-3);padding-left:0;padding-right:0;height:28px">
+              <span class="section-note">上限 {{ limit }} · 变大 {{ grownRows.length }} / {{ grownTotal }} · 变小 {{ shrunkRows.length }} / {{ shrunkTotal }}</span>
+              <span class="spacer" />
+              <button v-if="canLoadMore" class="btn ghost sm" :disabled="diffing" @click="loadMore">加载更多（到 {{ DIFF_LIMIT_MAX }}）</button>
             </div>
           </div>
 
-          <div class="card gv-coll">
-            <div class="gv-coll-head" @click="removedOpen = !removedOpen">
-              <Icon :name="removedOpen ? 'down' : 'right'" :size="10" />
-              <b>消失目录</b>
-              <span class="badge ok">{{ removedRows.length }}</span>
-              <span class="section-note">这次不见了</span>
-            </div>
-            <div v-if="removedOpen" class="coll-body">
-              <div v-if="!removedRows.length" class="section-note coll-empty">这段时间没有消失的目录。</div>
-              <div v-for="d in removedRows" :key="'r' + d.p" class="side-row" :title="d.p + '（已不存在）'" @click="drillInto(d)">
-                <span class="k c-ok mono">-{{ formatSizeCompact(d.fromSize || d.delta) }}</span>
-                <Icon name="folder" :size="11" />
-                <span class="rel mono" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+          <div class="gv-side">
+            <div class="card">
+              <button class="coll-head" @click="addedOpen = !addedOpen">
+                <Icon :name="addedOpen ? 'down' : 'right'" :size="12" /><span>新增目录</span><span class="sp"></span>
+                <span class="pill up">{{ addedRows.length }}</span>
+              </button>
+              <div v-if="addedOpen" class="coll-body">
+                <div v-if="!addedRows.length" class="section-note">这段时间没有新出现的目录。</div>
+                <div v-for="d in addedRows" :key="'a' + d.p" class="side-row" :title="d.p" @click="drillInto(d)">
+                  <span class="k up">+{{ formatSizeCompact(d.toSize || d.delta) }}</span>
+                  <span class="rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                </div>
               </div>
             </div>
-          </div>
 
-          <div class="card gv-coll gv-file">
-            <div class="gv-coll-head" @click="openFileDetail">
-              <Icon :name="detailOpen ? 'down' : 'right'" :size="10" />
-              <b>文件级明细</b>
-              <span class="section-note">{{ fileDiffLabel || '按文件看变化（次要）' }}</span>
+            <div class="card">
+              <button class="coll-head" @click="removedOpen = !removedOpen">
+                <Icon :name="removedOpen ? 'down' : 'right'" :size="12" /><span>消失目录</span><span class="sp"></span>
+                <span class="pill down">{{ removedRows.length }}</span>
+              </button>
+              <div v-if="removedOpen" class="coll-body">
+                <div v-if="!removedRows.length" class="section-note">这段时间没有消失的目录。</div>
+                <div v-for="d in removedRows" :key="'r' + d.p" class="side-row" :title="d.p + '（已不存在）'" @click="drillInto(d)">
+                  <span class="k down">−{{ formatSizeCompact(d.fromSize || d.delta) }}</span>
+                  <span class="rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                </div>
+              </div>
             </div>
 
-            <div v-if="detailOpen" class="coll-body file-body">
-              <!-- 上一轮的三个入口原样保留，只是从"主视觉"降到这里：保存/立即对比/对比最近两次 -->
-              <div class="file-tools">
-                <button class="btn ghost gv-mini" :disabled="fileSaving" title="保存一份文件级快照（原有能力）" @click="saveFileSnapshot">
-                  <span v-if="fileSaving" class="spinner" />保存当前快照
-                </button>
-                <button class="btn ghost gv-mini" :disabled="fileComparing" title="用上次快照对比现在的扫描结果" @click="compareFileNow">
-                  <span v-if="fileComparing" class="spinner" />立即对比
-                </button>
-                <button class="btn ghost gv-mini" :disabled="fileComparing || fileSnaps.length < 2" @click="compareFilePair">对比最近两次</button>
-              </div>
-              <div class="section-note file-meta">
-                <template v-if="fileLoading">正在读取…</template>
-                <template v-else-if="fileSnaps.length">文件级快照 {{ fileSnaps.length }} 份 · 最新 {{ formatDateTime(fileSnaps[0].scanTime) }}</template>
-                <template v-else>还没有文件级快照</template>
-              </div>
+            <div class="card">
+              <button class="coll-head" @click="openFileDetail">
+                <Icon :name="detailOpen ? 'down' : 'right'" :size="12" /><span>文件级明细</span><span class="sp"></span>
+                <span class="pill neutral">{{ fileDiffLabel || '次要' }}</span>
+              </button>
+              <div v-if="detailOpen" class="coll-body">
+                <div class="chips" style="margin:0 0 var(--s-2)">
+                  <button class="chip" :disabled="fileSaving" title="保存一份文件级快照（原有能力）" @click="saveFileSnapshot"><span v-if="fileSaving" class="spinner" />保存当前快照</button>
+                  <button class="chip" :disabled="fileComparing" title="用上次快照对比现在的扫描结果" @click="compareFileNow"><span v-if="fileComparing" class="spinner" />立即对比</button>
+                  <button class="chip" :disabled="fileComparing || fileSnaps.length < 2" @click="compareFilePair">对比最近两次</button>
+                </div>
+                <div class="section-note" style="margin-bottom:var(--s-2)">
+                  <template v-if="fileLoading">正在读取…</template>
+                  <template v-else-if="fileSnaps.length">文件级快照 {{ fileSnaps.length }} 份 · 最新 {{ formatDateTime(fileSnaps[0].scanTime) }}</template>
+                  <template v-else>还没有文件级快照</template>
+                </div>
 
-              <div v-if="fileNote" class="gv-note">
-                <Icon name="warn" :size="12" />
-                <span>没能和快照对比：{{ fileNote }}</span>
-              </div>
-
-              <div v-if="!fileDiff" class="section-note">还没有对比结果。</div>
-              <div v-else-if="fileNoChange" class="section-note">与上次快照相比没有新增、删除或大小变化。</div>
-              <div v-else class="file-groups">
-                <div class="dgroup">
-                  <div class="dh"><span class="c-bad">新增</span><span class="cnt">{{ fileCounts.added }} 项 · +{{ formatSize(fileDiff.addedTotalSize || 0) }}</span></div>
-                  <div v-for="i in fileDetail.added" :key="'a' + i.path" class="drow" :title="i.path" @click="openPath(i.path)">
-                    <span class="k c-bad mono">+{{ formatSizeCompact(i.size) }}</span>
-                    <Icon :name="i.isDir ? 'folder' : 'file'" :size="11" />
+                <div v-if="fileNote" class="note warn"><Icon name="warn" :size="12" />没能和快照对比：{{ fileNote }}</div>
+                <div v-if="!fileDiff" class="section-note">还没有对比结果。</div>
+                <div v-else-if="fileNoChange" class="section-note">与上次快照相比没有新增、删除或大小变化。</div>
+                <template v-else>
+                  <div class="label" style="margin:var(--s-2) 0 2px">新增 <span class="muted">{{ fileCounts.added }} 项 · +{{ formatSize(fileDiff.addedTotalSize || 0) }}</span></div>
+                  <div v-for="i in fileDetail.added" :key="'fa' + i.path" class="side-row" :title="i.path" @click="openPath(i.path)">
+                    <span class="k up">+{{ formatSizeCompact(i.size) }}</span>
                     <span class="p">{{ i.name }}</span>
                   </div>
                   <div v-if="!fileDetail.added.length" class="section-note">没有新增项。</div>
-                </div>
-                <div class="dgroup">
-                  <div class="dh"><span class="c-ok">删除</span><span class="cnt">{{ fileCounts.removed }} 项 · -{{ formatSize(fileDiff.removedTotalSize || 0) }}</span></div>
-                  <div v-for="i in fileDetail.removed" :key="'r' + i.path" class="drow" :title="i.path + '（已不存在）'">
-                    <span class="k c-ok mono">-{{ formatSizeCompact(i.size) }}</span>
-                    <Icon :name="i.isDir ? 'folder' : 'file'" :size="11" />
+                  <div class="label" style="margin:var(--s-3) 0 2px">删除 <span class="muted">{{ fileCounts.removed }} 项 · −{{ formatSize(fileDiff.removedTotalSize || 0) }}</span></div>
+                  <div v-for="i in fileDetail.removed" :key="'fr' + i.path" class="side-row" :title="i.path + '（已不存在）'">
+                    <span class="k down">−{{ formatSizeCompact(i.size) }}</span>
                     <span class="p">{{ i.name }}</span>
                   </div>
                   <div v-if="!fileDetail.removed.length" class="section-note">没有删除项。</div>
-                </div>
-                <div class="dgroup">
-                  <div class="dh"><span class="c-warn">修改</span><span class="cnt">{{ fileCounts.modified }} 项 · {{ signed(fileDiff.modifiedDelta || 0) }}</span></div>
-                  <div v-for="i in fileDetail.modified" :key="'m' + i.path" class="drow" :title="i.path" @click="openPath(i.path)">
-                    <span class="k mono" :class="i.delta > 0 ? 'c-bad' : 'c-ok'">{{ signedCompact(i.delta) }}</span>
-                    <Icon :name="i.isDir ? 'folder' : 'file'" :size="11" />
+                  <div class="label" style="margin:var(--s-3) 0 2px">修改 <span class="muted">{{ fileCounts.modified }} 项 · {{ signed(fileDiff.modifiedDelta || 0) }}</span></div>
+                  <div v-for="i in fileDetail.modified" :key="'fm' + i.path" class="side-row" :title="i.path" @click="openPath(i.path)">
+                    <span class="k" :class="i.delta > 0 ? 'up' : 'down'">{{ signedCompact(i.delta) }}</span>
                     <span class="p">{{ i.name }}</span>
                   </div>
                   <div v-if="!fileDetail.modified.length" class="section-note">没有修改项。</div>
-                </div>
+                </template>
               </div>
             </div>
           </div>
         </div>
-      </div>
 
-      <div v-else class="gv-empty">
-        <Icon name="warn" :size="26" />
-        <div class="t">这两份快照对比不出结果</div>
-        <div class="hint">{{ diffError || '后端返回了空的差异结果；可能其中一份已经超出保留期被清理。' }}</div>
-        <div class="gv-empty-actions">
-          <button class="btn" @click="reload">重试</button>
-          <button class="btn primary" :disabled="capturing" @click="captureNow">再记录一份</button>
+        <div v-else class="empty">
+          <Icon name="warn" :size="26" />
+          <span class="t">这两份快照对比不出结果</span>
+          <span class="hint">{{ diffError || '后端返回了空的差异结果；可能其中一份已经超出保留期被清理。' }}</span>
+          <div class="chips">
+            <button class="btn" @click="reload">重试</button>
+            <button class="btn primary" :disabled="capturing" @click="captureNow">再记录一份</button>
+          </div>
         </div>
-      </div>
-    </template>
+      </template>
+    </div>
   </div>
 </template>
 
 <style scoped>
-/* 主区域容器：自己滚动，不挤压右栏和目录树 */
-.gv { flex: 1; min-height: 0; overflow: auto; padding: 10px 12px 14px; display: flex; flex-direction: column; gap: 10px; }
-.gv-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-.gv-head svg { color: var(--accent); }
-.gv-head b { font-size: 12.5px; color: var(--tx-0); }
-.gv-path { max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
-.gv-head .spacer { flex: 1; }
-.gv-meta { white-space: nowrap; }
 .gv-custom { display: inline-flex; align-items: center; gap: 5px; }
 .gv-custom input {
-  width: 62px; height: 22px; padding: 0 6px; background: var(--bg-0);
-  border: 1px solid var(--bd-0); border-radius: var(--r); color: var(--tx-0); font: 11.5px var(--font-mono);
+  width: 64px; height: 24px; padding: 0 6px;
+  background: var(--bg-0); border: 1px solid var(--line); border-radius: var(--r-2);
+  color: var(--tx-0); font: 12px var(--font-mono);
 }
-.gv-custom input:focus { outline: none; border-color: var(--accent); }
-.gv-mini { height: 20px; padding: 0 7px; font-size: 11px; }
-.gv-range button { padding: 4px 8px; }
-
-.gv-loading { display: flex; align-items: center; gap: 8px; padding: 16px 2px; }
-
-/* 空态：主区域中央一块，和文件表的 .empty-state 同一种语汇 */
-.gv-empty {
-  flex: 1; min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  gap: 9px; color: var(--tx-2); padding: 30px 20px;
-}
-.gv-empty svg { width: 26px; height: 26px; color: var(--tx-3); }
-.gv-empty .t { color: var(--tx-1); font-size: 13px; }
-.gv-empty .hint { font-size: 11.5px; color: var(--tx-3); max-width: 560px; text-align: center; line-height: 1.9; }
-.gv-empty-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
-.gv-snapinfo {
-  margin-top: 6px; padding: 8px 10px; background: var(--bg-1);
-  border: 1px solid var(--bd-0); border-radius: var(--r); min-width: 320px;
-}
-
-.gv-kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
-.kpi { background: var(--bg-1); border: 1px solid var(--bd-0); border-radius: var(--r); padding: 7px 10px; min-width: 0; }
-.kpi .lbl { font-size: 10.5px; color: var(--tx-3); letter-spacing: .4px; text-transform: uppercase; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.kpi .v { font-size: 17px; color: var(--tx-0); margin: 3px 0 1px; }
-.kpi .sub { font-size: 10.5px; color: var(--tx-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.kpi.net.up .v { color: var(--bad); }
-.kpi.net.down .v { color: var(--ok); }
-
-.c-bad { color: var(--bad); }
-.c-ok { color: var(--ok); }
-.c-warn { color: var(--warn); }
-
-.gv-note { display: flex; align-items: center; gap: 6px; color: var(--warn); font-size: 11.5px; }
-.gv-note svg { flex: 0 0 12px; }
-
-/* 主区域高度大：两栏撑满剩余高度，榜内自己滚动，否则内容少的目录会留一大片空背景 */
-.gv-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 10px; align-items: stretch; flex: 1 1 auto; min-height: 0; }
-.card { background: var(--bg-1); border: 1px solid var(--bd-0); border-radius: var(--r); padding: 8px 10px 10px; min-width: 0; }
-.card h4 {
-  margin: 0; font-size: 10.5px; font-weight: 600; color: var(--tx-3);
-  letter-spacing: .6px; text-transform: uppercase; white-space: nowrap;
-}
-
-.gv-rank { display: flex; flex-direction: column; min-height: 0; }
-.gv-rank-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding-bottom: 7px; }
-.gv-rank-head .spacer { flex: 1; }
-.gv-dirseg button { padding: 3px 8px; font-size: 11px; }
-.gv-dirseg button.on { background: var(--accent-dim); color: var(--accent-tx); }
-.gv-rank-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-transform: none; letter-spacing: 0; }
-.rank-body { flex: 1 1 auto; min-height: 0; overflow: auto; }
-.rank-empty { padding: 10px 2px; }
-.rank-rows { display: flex; flex-direction: column; gap: 2px; }
-.rankrow {
-  display: flex; align-items: center; gap: 8px; height: 24px; padding: 0 3px;
-  border-radius: 2px; cursor: pointer; color: var(--tx-1);
-}
-.rankrow:hover { background: var(--hover); color: var(--tx-0); }
-.rankrow svg { color: var(--tx-3); flex: 0 0 12px; }
-/* 路径：前缀可截断、末段不截断（视觉上就是"中间省略"），否则一律砍结尾时
-   一屏里的行全变成同一个前缀，认不出是哪个文件夹 */
-.rankrow .rel { flex: 1 1 auto; min-width: 0; display: flex; font-size: 11.5px; white-space: nowrap; }
-.rankrow .rel .head { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.rankrow .rel .tail { flex: 0 0 auto; }
-.rankrow .badge { flex: 0 0 auto; min-width: 58px; justify-content: flex-end; }
-.rankrow .track { flex: 0 0 86px; height: 7px; background: var(--bg-3); border-radius: 2px; overflow: hidden; }
-.rankrow .track i { display: block; height: 100%; }
-.rankrow .track i.grown { background: var(--heat-4); }
-.rankrow .track i.shrunk { background: var(--heat-2); }
-.rankrow .sizes { flex: 0 0 118px; text-align: right; color: var(--tx-3); font-size: 10.5px; white-space: nowrap; }
-.rank-foot { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding-top: 7px; margin-top: 4px; border-top: 1px solid var(--bd-0); }
-.rank-foot .spacer { flex: 1; }
-
-.gv-side { display: flex; flex-direction: column; gap: 10px; min-height: 0; overflow: auto; padding-right: 2px; }
-.gv-coll { flex: 0 0 auto; }
-.gv-coll-head { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; row-gap: 4px; cursor: pointer; color: var(--tx-2); }
-.gv-coll-head:hover { color: var(--tx-0); }
-.gv-coll-head svg { color: var(--tx-3); flex: 0 0 10px; }
-/* 标题不参与压缩：210px 宽的右栏里它一旦换行，"文件级明细"会断成两行 */
-.gv-coll-head b { font-size: 11.5px; color: var(--tx-1); font-weight: 600; white-space: nowrap; flex: 0 0 auto; }
-.gv-coll-head .btn { flex: 0 0 auto; }
-.gv-coll-head .spacer { flex: 1; }
-.gv-coll-head .section-note { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.coll-body { margin-top: 6px; max-height: 232px; overflow: auto; }
-.coll-empty { padding: 2px 0 4px; }
-.side-row {
-  display: flex; align-items: center; gap: 7px; height: 21px; padding: 0 2px; border-radius: 2px;
-  cursor: pointer; color: var(--tx-1);
-}
-.side-row:hover { background: var(--hover); color: var(--tx-0); }
-.side-row svg { color: var(--tx-3); flex: 0 0 11px; }
-.side-row .k { flex: 0 0 52px; text-align: right; font-size: 10.5px; }
-.side-row .rel { flex: 1 1 auto; min-width: 0; display: flex; font-size: 11px; white-space: nowrap; }
-.side-row .rel .head { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
-.side-row .rel .tail { flex: 0 0 auto; }
-
-.gv-file { display: flex; flex-direction: column; min-height: 0; }
-.file-body { max-height: none; }
-.file-tools { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; flex-wrap: wrap; }
-.file-meta { margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.file-groups { display: flex; flex-direction: column; gap: 8px; }
-.dgroup { border-top: 1px solid var(--bd-0); padding-top: 6px; }
-.dgroup:first-child { border-top: 0; padding-top: 0; }
-.dh { display: flex; align-items: baseline; gap: 8px; font-size: 11px; margin-bottom: 3px; }
-.dh .cnt { color: var(--tx-3); font-size: 10.5px; }
-.drow { display: flex; align-items: center; gap: 7px; height: 21px; padding: 0 2px; border-radius: 2px; cursor: pointer; color: var(--tx-1); }
-.drow:hover { background: var(--hover); color: var(--tx-0); }
-.drow svg { color: var(--tx-3); flex: 0 0 11px; }
-.drow .k { flex: 0 0 62px; text-align: right; font-size: 10.5px; }
-.drow .p { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); font-size: 11px; }
-
-/* 断点顺序与整体一致：先让右栏收缩，主区域变窄后这里再改单列，不和顶栏抢宽度 */
-@media (max-width: 1100px) {
-  .gv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .gv-grid { grid-template-columns: minmax(0, 1fr); flex: 0 0 auto; }
-  .rank-body, .coll-body, .gv-side { overflow: visible; max-height: none; }
-  .rankrow .sizes { flex: 0 0 auto; }
-}
-@media (max-width: 620px) {
-  .rankrow .track { flex: 0 0 48px; }
-  .rankrow .sizes { display: none; }
-  .gv-path { max-width: 160px; }
-}
+.gv-custom input:focus { outline: none; border-color: var(--accent-text); }
 </style>

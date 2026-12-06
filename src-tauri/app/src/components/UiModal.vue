@@ -15,7 +15,7 @@ const emit = defineEmits(['close'])
       <div class="modal-head">
         <span>{{ title }}</span>
         <span class="spacer" />
-        <button class="theme-btn" title="关闭（Esc）" @click="emit('close')"><Icon name="x" :size="13" /></button>
+        <button class="ibtn" title="关闭（Esc）" @click="emit('close')"><Icon name="x" :size="16" /></button>
       </div>
       <div class="modal-body"><slot /></div>
     </div>

@@ -19,7 +19,7 @@ const props = defineProps({
 // 'copy' 改为 'context'：旧实现右键直接复制路径，与 FileTable 的右键上下文菜单不一致
 const emit = defineEmits(['open', 'navigate', 'back', 'retry', 'context', 'more', 'export-all'])
 
-const ROW_H = 23
+const ROW_H = 30
 const body = ref(null)
 const active = ref(-1)
 const scrollTop = ref(0)
@@ -121,53 +121,37 @@ function onScrollLoad() {
 </script>
 
 <template>
-  <div class="table-wrap" tabindex="0" @keydown="onKey">
-    <div class="search-head">
-      <Icon name="search" :size="13" />
-      <span class="mono">“{{ query }}”</span>
+  <div class="view" style="flex:1;min-height:0;display:flex;flex-direction:column">
+    <div class="searchbar">
+      <span class="pill accent">全盘搜索</span>
+      <span class="q">{{ query }}</span>
       <span class="badge" :class="results.length ? 'ok' : 'warn'">
         命中 {{ (total || results.length).toLocaleString() }} 项
       </span>
-      <span class="section-note">
-        <template v-if="results.length < (total || results.length)">
-          已显示前 {{ results.length.toLocaleString() }} 项
-        </template>
-        · 索引 {{ indexCount.toLocaleString() }} 项<template v-if="indexPartial">（部分目录）</template>
-        · 耗时 {{ elapsedMs }}ms<template v-if="scope"> · 范围 {{ scope }}</template>
+      <span class="meta">
+        索引 {{ indexCount.toLocaleString() }} 项<template v-if="indexPartial">（部分目录）</template>
+        · 耗时 {{ elapsedMs }} ms<template v-if="scope"> · 范围 {{ scope }}</template>
       </span>
-      <span class="spacer" style="flex:1" />
-      <button
-        v-if="truncated"
-        class="chip"
-        :disabled="loadingMore"
-        title="再加载 1000 条"
-        @click="emit('more')"
-      >
-        <span v-if="loadingMore" class="spinner" /><Icon v-else name="down" />加载更多
+      <span class="spacer"></span>
+      <button v-if="truncated" class="chip" :disabled="loadingMore" title="再加载 1000 条" @click="emit('more')">
+        <span v-if="loadingMore" class="spinner" /><Icon v-else name="down" :size="13" />加载更多
       </button>
-      <button
-        class="chip"
-        :disabled="exporting || !results.length"
-        title="导出全部命中（最多 5 万条）为 CSV"
-        @click="emit('export-all')"
-      >
-        <span v-if="exporting" class="spinner" /><Icon v-else name="tray" />导出全部
+      <button class="chip" :disabled="exporting || !results.length" title="导出全部命中（最多 5 万条）为 CSV" @click="emit('export-all')">
+        <span v-if="exporting" class="spinner" /><Icon v-else name="tray" :size="13" />导出全部
       </button>
-      <button class="chip" title="重新搜索" @click="emit('retry')"><Icon name="refresh" />重试</button>
-      <button class="chip" title="返回目录浏览（Esc）" @click="emit('back')"><Icon name="left" />返回目录</button>
+      <button class="chip" title="重新搜索" @click="emit('retry')"><Icon name="refresh" :size="13" />重试</button>
+      <button class="chip" title="返回目录浏览（Esc）" @click="emit('back')"><Icon name="left" :size="13" />返回目录</button>
     </div>
 
-    <div class="thead" style="grid-template-columns:24px minmax(220px,1fr) minmax(200px,1.2fr) 96px 104px">
-      <div />
+    <div class="thead search">
       <div>名称</div>
-      <div>路径</div>
-      <div class="num">大小</div>
-      <div>修改时间</div>
+      <div class="r">大小</div>
+      <div class="r">修改时间</div>
     </div>
 
-    <div ref="body" class="tbody" @scroll="onScrollLoad">
-      <div v-if="loading" class="empty-state"><span class="spinner" /><span class="t">正在搜索…</span></div>
-      <div v-else-if="!rows.length" class="empty-state">
+    <div ref="body" class="tbody" tabindex="0" @keydown="onKey" @scroll="onScrollLoad">
+      <div v-if="loading" class="empty"><span class="spinner" /><span class="t">正在搜索…</span></div>
+      <div v-else-if="!rows.length" class="empty">
         <Icon name="search" :size="26" />
         <span class="t">没有匹配的条目</span>
         <span class="hint">
@@ -176,30 +160,26 @@ function onScrollLoad() {
           <span class="mono">type:file|dir</span> · <span class="mono">mtime:&gt;7d</span>
         </span>
       </div>
-
       <template v-else>
-        <!-- 虚拟滚动：外层撑满总高度，内层按可视窗口偏移渲染 -->
         <div :style="{ height: totalHeight + 'px', position: 'relative' }">
-          <div :style="{ transform: `translateY(${padTop}px)` }">
+          <div :style="{ transform: 'translateY(' + padTop + 'px)' }">
             <div
               v-for="row in visibleRows"
               :key="row.r.path"
-              class="trow"
-              :class="{ odd: row.idx % 2 === 1, sel: row.idx === active }"
+              class="trow search"
+              :class="{ sel: row.idx === active }"
               :data-idx="row.idx"
-              :style="{
-                gridTemplateColumns: '24px minmax(220px,1fr) minmax(200px,1.2fr) 96px 104px',
-                height: ROW_H + 'px',
-              }"
               @click="active = row.idx"
               @dblclick="openRow(row.idx)"
               @contextmenu.prevent="onContext(row.r, row.idx, $event)"
             >
-              <div><Icon :name="row.r.isDir ? 'folder' : 'file'" :size="13" /></div>
-              <div class="nm"><span style="overflow:hidden;text-overflow:ellipsis">{{ row.r.name }}</span></div>
-              <div class="mono" style="color:var(--tx-3)" :title="row.r.path">{{ row.r.path }}</div>
-              <div class="num">{{ formatSize(row.r.size) }}</div>
-              <div class="mono">{{ formatDateTime(row.r.mtime) }}</div>
+              <div class="n">
+                <Icon :name="row.r.isDir ? 'folder' : 'file'" :size="16" />
+                <span class="truncate" :title="row.r.name">{{ row.r.name }}</span>
+                <span class="p">{{ row.r.path }}</span>
+              </div>
+              <div class="v r">{{ formatSize(row.r.size) }}</div>
+              <div class="tm" :title="formatDateTime(row.r.mtime)">{{ formatDateTime(row.r.mtime) }}</div>
             </div>
           </div>
         </div>
@@ -209,24 +189,12 @@ function onScrollLoad() {
     <div class="tfoot">
       <span>
         <template v-if="total > results.length">
-          共 <b>{{ total.toLocaleString() }}</b> 项命中 · 已加载
-          <b>{{ results.length.toLocaleString() }}</b> 项 · 滚到底部或点"加载更多"
+          共 <b>{{ total.toLocaleString() }}</b> 项命中 · 已加载 <b>{{ results.length.toLocaleString() }}</b> 项 · 滚到底部或点「加载更多」
         </template>
         <template v-else>共 <b>{{ results.length.toLocaleString() }}</b> 项命中</template>
       </span>
-      <span style="margin-left:auto">
-        <kbd>↑</kbd><kbd>↓</kbd>/<kbd>PgUp</kbd><kbd>PgDn</kbd> 选择 · <kbd>Enter</kbd> 打开 ·
-        <kbd>Esc</kbd> 返回 · 双击打开
-      </span>
+      <span class="spacer"></span>
+      <span><kbd>↑</kbd><kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 打开 · <kbd>Esc</kbd> 返回</span>
     </div>
   </div>
 </template>
-
-<style scoped>
-.search-head {
-  display: flex; align-items: center; gap: 9px; height: 30px; padding: 0 10px;
-  border-bottom: 1px solid var(--bd-0); background: var(--bg-1); color: var(--tx-1);
-}
-.search-head .mono { color: var(--tx-0); }
-.tbody { position: relative; }
-</style>

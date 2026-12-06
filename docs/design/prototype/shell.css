@@ -1,0 +1,208 @@
+/* ==========================================================================
+   shell.css — app frame: command bar · rail · tree · panel · status bar
+   Chrome = one row (was three). Side columns sit one step darker than the
+   canvas so the data area reads as the brightest surface.
+   ========================================================================== */
+
+.app {
+  display: grid;
+  grid-template-rows: var(--cmd-h) minmax(0, 1fr) var(--status-h);
+  height: 100vh;
+  background: var(--bg-1);
+}
+
+/* ── command bar ──────────────────────────────────────────────────────── */
+.cmdbar {
+  display: flex; align-items: center; gap: var(--s-2);
+  padding: 0 var(--s-3);
+  background: var(--bg-0);
+  border-bottom: 1px solid var(--line);
+  user-select: none;
+}
+.brand {
+  display: flex; align-items: center; gap: var(--s-2);
+  flex: 0 0 auto; padding-right: var(--s-2);
+  color: var(--tx-0); font-size: var(--fs-md); font-weight: 600; letter-spacing: -.01em;
+}
+.brand svg.ic { color: var(--accent); }
+.nav { display: flex; gap: 2px; flex: 0 0 auto; }
+
+.crumbs {
+  display: flex; align-items: center; gap: 2px;
+  height: var(--ctl-h); padding: 0 4px 0 10px;
+  flex: 0 1 380px; min-width: 140px;
+  background: var(--bg-2); border-radius: var(--r-2);
+  font-size: var(--fs-base); color: var(--tx-2);
+}
+.crumbs .crumb {
+  max-width: 180px; padding: 2px 5px; border-radius: var(--r-1);
+  color: var(--tx-1); cursor: pointer;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.crumbs .crumb:hover { background: var(--bg-3); color: var(--tx-0); }
+.crumbs .crumb.cur { color: var(--tx-0); font-weight: 600; }
+.crumbs .sep { color: var(--tx-2); }
+.crumbs .sp { flex: 1; min-width: 4px; }
+.crumbs .ibtn { width: 24px; height: 24px; }
+
+.omni { flex: 1 1 300px; max-width: 460px; min-width: 150px; }
+.omni .pill { flex: 0 0 auto; }
+.cmdbar .sp { flex: 1 1 auto; min-width: 0; }
+.cmdbar .actions { display: flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+
+/* ── body grid ────────────────────────────────────────────────────────── */
+.body {
+  position: relative;
+  display: grid;
+  grid-template-columns: var(--rail-w) var(--tree-w) minmax(0, 1fr) var(--panel-w);
+  min-height: 0;
+}
+.body > .rail { grid-column: 1; }
+.body > .tree { grid-column: 2; }
+.body > .main { grid-column: 3; }
+.body > .panel { grid-column: 4; }
+.body.no-tree { --tree-w: 0px; }
+.body.no-panel { --panel-w: 0px; }
+.body.no-tree > .tree, .body.no-panel > .panel { display: none; }
+
+/* ── rail ─────────────────────────────────────────────────────────────── */
+.rail {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  padding: var(--s-2) 0;
+  background: var(--bg-0); border-right: 1px solid var(--line);
+  user-select: none; min-height: 0;
+}
+.rail-btn {
+  position: relative;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+  width: 52px; height: 50px; padding: 0;
+  background: none; border: 0; border-radius: var(--r-2);
+  color: var(--tx-2); font-size: var(--fs-micro); font-weight: 500;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.rail-btn:hover { background: var(--bg-2); color: var(--tx-0); }
+.rail-btn.on { background: var(--accent-soft); color: var(--accent-text); }
+.rail-btn.on::before {
+  content: ''; position: absolute; left: -4px; top: 12px; bottom: 12px; width: 3px;
+  background: var(--accent); border-radius: 0 3px 3px 0;
+}
+.rail-btn.pressed { color: var(--tx-0); background: var(--bg-2); }
+.rail-btn .badge {
+  position: absolute; top: 5px; right: 5px;
+  min-width: 16px; height: 16px; padding: 0 4px;
+  background: var(--warn); color: var(--bg-0); border-radius: var(--r-pill);
+  font-size: 10px; font-weight: 700; line-height: 16px; text-align: center;
+}
+.rail-btn .dot { position: absolute; top: 8px; right: 9px; }
+.rail-sep { width: 28px; height: 1px; margin: var(--s-2) 0; background: var(--line); }
+.rail .sp { flex: 1; }
+
+/* ── tree ─────────────────────────────────────────────────────────────── */
+.tree {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg-0); border-right: 1px solid var(--line);
+}
+.tree-head {
+  display: flex; align-items: center; gap: var(--s-2);
+  height: var(--head-h); padding: 0 var(--s-2) 0 var(--s-3);
+  flex: 0 0 auto;
+}
+.tree-head .sp { flex: 1; }
+.tree-head .ibtn { width: 24px; height: 24px; }
+.vols {
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 0 var(--s-2) var(--s-3);
+  border-bottom: 1px solid var(--line);
+  flex: 0 0 auto;
+}
+.vol {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: var(--s-2);
+  height: 28px; padding: 0 var(--s-2);
+  background: none; border: 0; border-radius: var(--r-2);
+  color: var(--tx-1); text-align: left;
+}
+.vol:hover { background: var(--bg-2); }
+.vol.on { background: var(--accent-soft); }
+.vol .nm { font-weight: 600; color: var(--tx-0); white-space: nowrap; }
+.vol.on .nm { color: var(--accent-text); }
+.vol .free { font-size: var(--fs-sm); color: var(--tx-2); white-space: nowrap; }
+.vol .track { height: 4px; }
+.vol .track > i.ok { background: var(--down); }
+.vol .track > i.warn { background: var(--warn); }
+.vol .track > i.bad { background: var(--up); }
+.tree-scroll { flex: 1; min-height: 0; overflow: auto; padding: var(--s-1) 0 var(--s-3); }
+.tree-sec { padding: var(--s-3) var(--s-3) var(--s-1); }
+.tnode {
+  position: relative;
+  display: flex; align-items: center; gap: 6px;
+  height: var(--row-h); padding-right: var(--s-3);
+  color: var(--tx-1); cursor: pointer;
+}
+.tnode:hover { background: var(--bg-2); color: var(--tx-0); }
+.tnode.on { background: var(--bg-3); color: var(--tx-0); }
+.tnode .tw { display: flex; align-items: center; justify-content: center; width: 14px; height: 14px; flex: 0 0 14px; color: var(--tx-2); }
+.tnode svg.ic { color: var(--tx-2); }
+.tnode .lbl { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tnode .sz { font-size: var(--fs-sm); color: var(--tx-2); }
+.tnode .fill { position: absolute; left: 0; bottom: 0; height: 2px; background: var(--bg-4); border-radius: 0 2px 2px 0; }
+
+/* ── main ─────────────────────────────────────────────────────────────── */
+.main { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-1); }
+.view { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+
+/* ── inspector panel ──────────────────────────────────────────────────── */
+.panel {
+  display: flex; flex-direction: column; min-height: 0;
+  background: var(--bg-0); border-left: 1px solid var(--line);
+}
+.panel-tabs {
+  display: flex; align-items: center; gap: var(--s-1);
+  height: var(--head-h); padding: 0 var(--s-2);
+  border-bottom: 1px solid var(--line); flex: 0 0 auto;
+}
+.panel-tabs button {
+  display: inline-flex; align-items: center; gap: 6px;
+  height: 26px; padding: 0 10px;
+  background: none; border: 0; border-radius: var(--r-2);
+  color: var(--tx-2); font-size: var(--fs-sm); font-weight: 500;
+  transition: background var(--dur) var(--ease), color var(--dur) var(--ease);
+}
+.panel-tabs button:hover { background: var(--bg-2); color: var(--tx-0); }
+.panel-tabs button.on { background: var(--bg-3); color: var(--tx-0); }
+.panel-tabs .sp { flex: 1; }
+.panel-body { flex: 1; min-height: 0; overflow: auto; padding: var(--s-4); }
+
+/* ── status bar ───────────────────────────────────────────────────────── */
+.statusbar {
+  display: flex; align-items: center; gap: var(--s-3);
+  padding: 0 var(--s-3);
+  background: var(--bg-0); border-top: 1px solid var(--line);
+  color: var(--tx-2); font-size: var(--fs-sm); white-space: nowrap; overflow: hidden;
+  user-select: none;
+}
+.st { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
+.st b { color: var(--tx-1); font-weight: 600; }
+.st.click { cursor: pointer; padding: 3px 6px; margin: 0 -6px; border-radius: var(--r-1); }
+.st.click:hover { background: var(--bg-2); color: var(--tx-0); }
+.st-div { width: 1px; height: 14px; background: var(--line); flex: 0 0 auto; }
+.statusbar .sp { flex: 1; min-width: 0; }
+
+/* ── responsive: the file table is the last thing to lose width ───────── */
+@media (max-width: 1320px) { :root { --tree-w: 208px; --panel-w: 288px; } }
+@media (max-width: 1100px) {
+  .body { grid-template-columns: var(--rail-w) var(--tree-w) minmax(0, 1fr) 0; }
+  .body > .panel {
+    position: absolute; right: 0; top: 0; bottom: 0; width: 300px; z-index: 5;
+    box-shadow: var(--shadow-pop);
+  }
+  .crumbs { flex-basis: 260px; }
+}
+@media (max-width: 860px) {
+  .body { grid-template-columns: var(--rail-w) 0 minmax(0, 1fr) 0; }
+  .body > .tree {
+    position: absolute; left: var(--rail-w); top: 0; bottom: 0; width: 260px; z-index: 5;
+    box-shadow: var(--shadow-pop);
+  }
+  .brand span { display: none; }
+  .nav { display: none; }
+}

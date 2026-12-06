@@ -1,6 +1,7 @@
 <script setup>
 import { computed, ref, onMounted, onUnmounted } from 'vue'
-import { formatSizeCompact, heatLevel, heatVar } from '../utils/format.js'
+import Icon from './Icon.vue'
+import { formatSizeCompact, heatLevel } from '../utils/format.js'
 
 const props = defineProps({
   items: { type: Array, default: () => [] },
@@ -153,7 +154,10 @@ const labelMode = (c) => {
 
 <template>
   <div ref="box" class="tm-box">
-    <div v-if="!cells.length" class="section-note">当前目录没有可展示的条目。</div>
+    <div v-if="!cells.length" class="empty">
+      <Icon name="grid" :size="24" />
+      <span class="t">当前目录没有可展示的条目</span>
+    </div>
     <template v-else>
       <div
         v-for="c in cells"
@@ -164,22 +168,27 @@ const labelMode = (c) => {
           top: c.y + '%',
           width: c.w + '%',
           height: c.h + '%',
-          background: heatVar(heatLevel(c.size, maxCell)),
+          background: 'var(--heat-' + heatLevel(c.size, maxCell) + ')',
+          color: 'var(--heat-' + heatLevel(c.size, maxCell) + '-ink)',
           cursor: c.rest ? 'default' : 'pointer',
         }"
-        :title="`${c.name}\n${formatSizeCompact(c.size)}${c.rest ? '' : '\n点击进入'}`"
+        :title="c.name + ' · ' + formatSizeCompact(c.size) + (c.rest ? '' : ' · 点击进入')"
         @click="!c.rest && emit('navigate', c.path)"
       >
         <template v-if="labelMode(c) === 'full'">
           <div class="n">{{ c.name }}</div>
-          <b>{{ formatSizeCompact(c.size) }}</b>
+          <div class="s">{{ formatSizeCompact(c.size) }}</div>
         </template>
         <template v-else-if="labelMode(c) === 'size'">
-          <b>{{ formatSizeCompact(c.size) }}</b>
+          <div class="s">{{ formatSizeCompact(c.size) }}</div>
         </template>
       </div>
       <div class="tm-legend">
-        面积 ∝ 体积 · 前 {{ cells.filter((c) => !c.rest).length }} 项占 {{ topShare }}%
+        <span>面积 ∝ 体积</span>
+        <span class="ramp"><i v-for="i in 5" :key="i" :style="{ background: 'var(--heat-' + i + ')' }" /></span>
+        <span>小 → 大</span>
+        <span class="sep-dot">·</span>
+        <span>前 {{ cells.filter((c) => !c.rest).length }} 项占 {{ topShare }}%</span>
       </div>
     </template>
   </div>
@@ -187,41 +196,30 @@ const labelMode = (c) => {
 
 <style scoped>
 .tm-box {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  min-height: 90px;
-  background: var(--bg-0);
-  border: 1px solid var(--bd-0);
-  border-radius: var(--r);
-  overflow: hidden;
+  position: relative; flex: 1; min-height: 0;
+  margin: var(--s-3) var(--s-4) var(--s-4);
+  background: var(--bg-0); border-radius: var(--r-3); overflow: hidden;
 }
+.tm-box .empty { position: absolute; inset: 0; min-height: 0; }
 .cell {
-  position: absolute;
-  padding: 3px 5px;
-  overflow: hidden;
-  color: var(--tx-0);
-  border: 1px solid color-mix(in srgb, var(--bg-0) 70%, transparent);
-  box-sizing: border-box;
+  position: absolute; padding: 6px 8px; overflow: hidden;
+  border: 2px solid var(--bg-1); border-radius: var(--r-2);
+  transition: filter var(--dur) var(--ease);
 }
-.cell:hover { outline: 1px solid var(--accent); outline-offset: -1px; }
+.cell:hover { filter: brightness(1.14); }
 .cell .n {
-  font-size: 11px;
-  line-height: 1.25;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-size: var(--fs-sm); font-weight: 600; line-height: 1.3;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
-.cell b { display: block; font: 10px var(--font-mono); opacity: 0.85; font-weight: 400; }
+.cell .s { font-size: var(--fs-micro); opacity: .88; }
 .tm-legend {
-  position: absolute;
-  right: 5px;
-  bottom: 3px;
-  font-size: 10px;
-  color: var(--tx-2);
-  background: color-mix(in srgb, var(--bg-0) 75%, transparent);
-  padding: 0 4px;
-  border-radius: 2px;
-  pointer-events: none;
+  position: absolute; left: var(--s-3); bottom: var(--s-3);
+  display: flex; align-items: center; gap: var(--s-2);
+  padding: 4px 10px; border-radius: var(--r-pill);
+  background: color-mix(in oklab, var(--bg-0) 84%, transparent);
+  color: var(--tx-1); font-size: var(--fs-micro);
 }
+.tm-legend .ramp { display: flex; gap: 2px; }
+.tm-legend .ramp i { width: 16px; height: 6px; border-radius: 2px; }
+.tm-legend .sep-dot { color: var(--tx-2); }
 </style>

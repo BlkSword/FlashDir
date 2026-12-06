@@ -200,17 +200,14 @@ const volTitle = (v) => `${v.letter}: ${v.fs || '未知'}${v.label ? ' · ' + v.
 </script>
 
 <template>
-  <div class="fd-col tree">
+  <aside class="fd-col tree">
     <div class="tree-head">
-      <Icon name="folder" :size="12" />
-      <span>目录 · 按占用排序</span>
-      <span class="section-note kbd-hint" style="font-size:10px;margin-left:4px">↑↓ ←→ Enter</span>
-      <span class="spacer" style="flex:1" />
-      <button class="theme-btn" style="padding:0 2px" title="刷新目录树" @click="loadRoot">
-        <Icon name="refresh" :size="12" />
-      </button>
+      <span class="label">目录</span>
+      <span class="muted" style="font-size:var(--fs-sm)">按占用</span>
+      <span class="sp"></span>
+      <button class="ibtn" title="刷新目录树" @click="loadRoot"><Icon name="refresh" :size="14" /></button>
     </div>
-    <!-- 卷容量条：从标题栏搬到树顶，和下面的盘符列表合并成一处 -->
+
     <div v-if="volumes.length" class="tree-vols">
       <button
         v-for="v in volumes"
@@ -220,11 +217,12 @@ const volTitle = (v) => `${v.letter}: ${v.fs || '未知'}${v.label ? ' · ' + v.
         :title="volTitle(v)"
         @click="emit('navigate', v.letter + ':/')"
       >
-        <span>{{ v.letter }}:</span>
-        <span class="bar"><i :class="usageClass(usedRatio(v))" :style="{ width: Math.min(100, usedRatio(v) * 100) + '%' }" /></span>
-        <span class="free">{{ formatSizeCompact(v.freeBytes) }}</span>
+        <span class="nm">{{ v.letter }}:</span>
+        <span class="track"><i :class="usageClass(usedRatio(v))" :style="{ width: Math.min(100, usedRatio(v) * 100) + '%' }" /></span>
+        <span class="free">{{ formatSizeCompact(v.freeBytes) }} 可用</span>
       </button>
     </div>
+
     <div class="tree-scroll" tabindex="0" @keydown="onKey" @click="ensureFocus">
       <template v-if="nodes.length">
         <div
@@ -233,22 +231,25 @@ const volTitle = (v) => `${v.letter}: ${v.fs || '未知'}${v.label ? ' · ' + v.
           class="tnode"
           :class="{ on: row.node.path === selectedPath, focus: focusIndex === i }"
           :data-idx="i"
-          :style="{ paddingLeft: 6 + row.depth * 14 + 'px' }"
+          :style="{ paddingLeft: 10 + row.depth * 14 + 'px' }"
           :title="row.node.path"
           @click="click(row.node)"
         >
-          <span class="fill" :style="{ width: row.fill + '%' }" />
           <span class="twist" @click.stop="toggle(row.node)">
-            <Icon :name="row.node.open ? 'down' : 'right'" :size="9" />
+            <Icon :name="row.node.open ? 'down' : 'right'" :size="10" />
           </span>
-          <Icon class="ico" :name="row.node.open ? 'folder-open' : 'folder'" :size="13" />
+          <Icon class="ico" :name="row.node.open ? 'folder-open' : 'folder'" :size="15" />
           <span class="lbl">{{ row.node.name }}</span>
           <span class="sz">{{ formatSizeCompact(row.node.size) }}</span>
+          <span class="fill" :style="{ width: row.fill + '%' }" />
         </div>
       </template>
+      <div v-else-if="!loading" class="section-note" style="padding:6px 12px">
+        先扫描一个目录，这里显示它的子目录与占比。
+      </div>
 
       <template v-if="historyTop.length">
-        <div class="tree-sec">最近扫描</div>
+        <div class="tree-sec label">最近扫描</div>
         <div
           v-for="(h, i) in historyTop"
           :key="'h' + i"
@@ -258,11 +259,11 @@ const volTitle = (v) => `${v.letter}: ${v.fs || '未知'}${v.label ? ' · ' + v.
           @click="emit('navigate', h.path)"
         >
           <span class="twist" />
-          <Icon class="ico" name="clock" :size="13" />
+          <Icon class="ico" name="clock" :size="15" />
           <span class="lbl">{{ baseName(h.path) }}</span>
           <span class="sz">{{ formatSizeCompact(h.totalSize || 0) }}</span>
         </div>
       </template>
     </div>
-  </div>
+  </aside>
 </template>
