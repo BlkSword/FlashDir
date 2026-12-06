@@ -1469,26 +1469,36 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       <pre class="mono-block">{{ diagnosticsText }}</pre>
     </UiModal>
 
-    <UiModal :open="aboutOpen" title="关于 FlashDir" width="580px" @close="aboutOpen = false">
+    <UiModal :open="aboutOpen" title="关于 FlashDir" width="620px" @close="aboutOpen = false">
       <div style="display:flex;gap:14px;align-items:flex-start">
         <span style="color:var(--accent-text);flex:0 0 auto"><Icon name="mark" :size="30" /></span>
-        <div>
-          <div style="font-weight:600;font-size:var(--fs-md);margin-bottom:6px">FlashDir 3.5.4 · 磁盘可观测性</div>
+        <div style="min-width:0">
+          <div style="font-weight:600;font-size:var(--fs-md);margin-bottom:2px">磁盘可观测性工具</div>
+          <div class="section-note" style="margin-bottom:8px">FlashDir 3.5.5 · Windows x64</div>
           <p class="section-note" style="margin:0 0 8px">
             NTFS MFT 直读扫描、USN 增量刷新、目录级历史（这段时间哪些文件夹变大 / 变小）、
             实时变更监听（落到具体文件）、跨盘全局搜索、文件级快照对比、重复文件检测、
-            18 类开发缓存识别，以及给 AI 客户端用的 MCP 端点。
+            18 类开发缓存识别（可在设置里追加自定义匹配），以及给 AI 客户端用的 MCP 端点。
           </p>
           <p class="section-note" style="margin:0 0 8px">
             扫描与索引全程只读，不修改、不删除任何文件；所有数据只存在本机 ~/.flashdir，无遥测、无上传。
           </p>
-          <div class="section-note">
+          <p class="section-note" style="margin:0 0 8px">
+            设置（图标栏底部齿轮）可切换主题、图标颜色、行密度、分页与排序、搜索排序与上限、
+            可回收阈值与自定义匹配、增长默认范围、监听间隔，以及 MCP 端点。
+          </p>
+          <div class="section-note" style="margin-bottom:8px">
             快捷键：<kbd>Ctrl</kbd>+<kbd>K</kbd> 命令与文件搜索 ·
             <kbd>Ctrl</kbd>+<kbd>F</kbd> 过滤 ·
             <kbd>F5</kbd> 增量刷新 ·
             <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>R</kbd> 强制全量 ·
             <kbd>Ctrl</kbd>+<kbd>B</kbd> 检查器 · <kbd>Ctrl</kbd>+<kbd>J</kbd> 目录树 · <kbd>Ctrl</kbd>+<kbd>I</kbd> 检查 ·
             <kbd>Ctrl</kbd>+<kbd>1..3</kbd> 主视图 · <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>1..6</kbd> 检查器 / 视图
+          </div>
+          <div class="section-note" style="opacity:.85">
+            FlashDir — a Windows disk observability tool: NTFS MFT/USN scanning, directory-level history and
+            snapshot diffing, live change watching, cross-volume search, duplicate and dev-cache analysis,
+            and a built-in MCP server for AI clients.
           </div>
         </div>
       </div>
