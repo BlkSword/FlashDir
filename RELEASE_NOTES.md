@@ -33,7 +33,7 @@
 
 ### 修复
 
-- 检查器在未选中条目时读 `item.isDir` 崩溃（界面错误 @Inspector）。
+- 检查器在未选中条目时读 `item.isDir` 崩溃（Vue 组件 Inspector 的运行时错误：`Cannot read properties of null (reading 'isDir')`）。
 - 图标退化为实心黑：`Icon` 组件缺 `class="ic"`，`<use>` 回落到 SVG 默认 `fill:black`。
 - 命令栏在 flex 骨架下高度塌陷（29px → 44px）。
 - `Ctrl+F` 仍指向已移除的旧过滤框，改为聚焦命令栏统一输入框。
