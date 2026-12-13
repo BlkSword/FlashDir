@@ -747,7 +747,8 @@ kbd {
 .rankrow {
   display: grid; grid-template-columns: 16px minmax(0, 1fr) minmax(56px, 110px) 76px 118px;
   align-items: center; gap: var(--s-3);
-  height: var(--row-h); padding: 0 var(--s-2); margin: 0 calc(var(--s-2) * -1);
+  /* 高度自适应：同名目录会多一行完整路径小字（见 .relwrap .sub） */
+  min-height: var(--row-h); padding: 2px var(--s-2); margin: 0 calc(var(--s-2) * -1);
   border-radius: var(--r-1); cursor: pointer;
 }
 .rankrow:hover { background: var(--bg-3); }
@@ -1018,3 +1019,34 @@ html[data-density="compact"] { --row-h: 26px; --head-h: 32px; }
 [data-theme="light"] .set-row.stack .ta { background: var(--bg-1); }
 .set-row.stack .ta::placeholder { color: var(--tx-2); }
 .set-row.stack .ta:focus { outline: none; border-color: var(--accent-text); box-shadow: 0 0 0 3px var(--accent-soft); }
+
+/* ── 勾选行：整行是点击目标（≥28px），不再用小复选框当控件 ───────────── */
+.opt-check {
+  display: inline-flex; align-items: center; gap: var(--s-2);
+  min-height: 28px; padding: 0 var(--s-2) 0 0;
+  background: none; border: 0; border-radius: var(--r-2);
+  color: var(--tx-1); font-size: var(--fs-sm); text-align: left;
+}
+.opt-check:hover { color: var(--tx-0); }
+.opt-check .box {
+  width: 16px; height: 16px; flex: 0 0 16px;
+  border: 1px solid var(--line-strong); border-radius: var(--r-1);
+  background: var(--bg-0);
+  transition: background var(--dur) var(--ease), border-color var(--dur) var(--ease);
+}
+[data-theme="light"] .opt-check .box { background: var(--bg-1); }
+.opt-check.on .box { background: var(--accent-text); border-color: var(--accent-text); }
+.opt-check.on { color: var(--tx-0); }
+
+/* ── 榜单行：同名目录补一行完整相对路径，用于区分 ───────────────────── */
+.relwrap { display: flex; flex-direction: column; min-width: 0; gap: 1px; }
+.relwrap .sub {
+  font-family: var(--font-mono); font-size: var(--fs-micro); line-height: 1.35; color: var(--tx-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.side-row .relwrap { min-width: 0; }
+
+/* 状态栏里的强调色文字（新版本提示用） */
+.statusbar .accent-text { color: var(--accent-text); }
+/* 搜索空态里的「索引可能过期」提示：用警告色而不是普通次要文字 */
+.empty .hint.warn-line { color: var(--warn); max-width: 520px; }

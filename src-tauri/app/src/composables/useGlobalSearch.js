@@ -146,6 +146,8 @@ export function useGlobalSearch() {
     // USN 增量同步状态（就绪后可见）：最近同步时间与"增量窗口已失效"的盘
     const usnLastSync = computed(() => (ready.value ? state.index.data?.usnLastSync || 0 : 0))
     const usnStaleDrives = computed(() => (ready.value ? state.index.data?.usnStaleDrives || [] : []))
+    /** 索引年龄（秒）：USN 增量失效时索引会停在构建那一刻，界面据此提示「多久没更新」 */
+    const indexAgeSecs = computed(() => (ready.value ? state.index.data?.indexAgeSecs || 0 : 0))
     const syncing = ref(false)
 
     /** 手动触发一次 USN 增量同步；后端有预算，未追平会留到下次继续 */
@@ -197,6 +199,7 @@ export function useGlobalSearch() {
         syncing,
         usnLastSync,
         usnStaleDrives,
+        indexAgeSecs,
     restartAsAdmin,
   }
 }

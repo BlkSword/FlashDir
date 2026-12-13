@@ -11,6 +11,40 @@ use std::sync::{Arc, OnceLock};
 use crate::scan::{CompactString, Item, ScanResult};
 use crate::global_search::IndexEntry;
 
+/// 把一批索引条目用单条多行 INSERT 写入（调用方保证已在事务内）。
+///
+/// 只用于「全量重建」这条路径：那时表一定是 4 列 schema（老库会先 DROP+CREATE）。
+///
+/// 为什么批量：100 万行逐条 `stmt.execute` 的耗时几乎全在每行的
+/// prepare/step/页定位开销上，而不是真正的写页；按 256 行合成一条语句后
+/// 写入与 WAL 增长都明显下降（WAL 越小，下次冷启动要读回的页越少）。
+fn insert_rows(tx: &rusqlite::Transaction<'_>, rows: &[crate::global_search::IndexEntry]) -> anyhow::Result<()> {
+    use rusqlite::ToSql;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut sql = String::with_capacity(80 + rows.len() * 22);
+    sql.push_str("INSERT OR REPLACE INTO global_index (path, size, is_dir, mtime) VALUES ");
+    for i in 0..rows.len() {
+        if i > 0 {
+            sql.push(',');
+        }
+        let b = i * 4;
+        sql.push_str(&format!("(?{},?{},?{},?{})", b + 1, b + 2, b + 3, b + 4));
+    }
+    let mut stmt = tx.prepare_cached(&sql)?;
+    let mut values: Vec<Box<dyn ToSql>> = Vec::with_capacity(rows.len() * 4);
+    for e in rows {
+        values.push(Box::new(e.path.to_string()));
+        values.push(Box::new(e.size));
+        values.push(Box::new(e.is_dir as i64));
+        values.push(Box::new(e.mtime));
+    }
+    let refs: Vec<&dyn ToSql> = values.iter().map(|b| b.as_ref()).collect();
+    stmt.execute(refs.as_slice())?;
+    Ok(())
+}
+
 /// blob 文件所在目录：~/.flashdir/blobs
 fn blobs_dir() -> Option<std::path::PathBuf> {
     let mut p = DiskCache::get_cache_path().ok()?;
@@ -1784,23 +1818,31 @@ impl DiskCache {
                 // 已是新 schema：表结构不用动，清空即可（腾出的页会被下面的 INSERT 复用）
                 tx.execute("DELETE FROM global_index", [])?;
             }
-            {
-                let mut stmt = tx.prepare(
-                    "INSERT OR REPLACE INTO global_index
-                     (path, size, is_dir, mtime)
-                     VALUES (?1, ?2, ?3, ?4)",
-                )?;
-                for chunk in rx {
-                    for e in chunk {
-                        stmt.execute(params![e.path, e.size, e.is_dir as i64, e.mtime])?;
+            // 分块多行 INSERT：逐条 execute 在 100 万行上是纯开销（每行一次
+            // sqlite3_step + 页定位），实测改为 256 行/批后写入明显更快，且 WAL
+            // 增长更小（下次冷启动要读的 WAL 页更少）。
+            const ROWS_PER_STMT: usize = 256;
+            let mut pending: Vec<IndexEntry> = Vec::with_capacity(ROWS_PER_STMT);
+            for chunk in rx {
+                for e in chunk {
+                    pending.push(e);
+                    if pending.len() >= ROWS_PER_STMT {
+                        insert_rows(&tx, &pending)?;
+                        pending.clear();
                     }
                 }
+            }
+            if !pending.is_empty() {
+                insert_rows(&tx, &pending)?;
             }
             // 全量重建结束时这份库一定是 4 列 schema（老库刚被 DROP+CREATE 换掉），
             // 顺手落标记：与 migrate_global_index_schema 同一套语义（见 GLOBAL_INDEX_SCHEMA_KEY）。
             // 标记只是"快路径"信息，真正判定始终是列探测，所以这里写不写都不影响正确性。
             mark_global_index_schema(&tx)?;
             tx.commit()?;
+            // 无论是否迁移 schema，写完都收敛一次 WAL：索引重建会写几百万行，
+            // WAL 不截断的话下次冷启动要把这些页一起读回来。
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)");
             if legacy {
                 // 缓存必须立刻跟上：否则同一实例后面的 upsert 还会按 9 列去写这张 4 列的表
                 *self.global_index_new_schema.lock() = Some(true);

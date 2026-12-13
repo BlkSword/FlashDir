@@ -25,6 +25,7 @@ import { useTheme } from './composables/useTheme.js'
 import { useToasts } from './composables/useToasts.js'
 import { useGlobalSearch } from './composables/useGlobalSearch.js'
 import { settings } from './composables/useSettings.js'
+import { checkUpdate, currentVersion, updateState } from './utils/updateCheck.js'
 import { formatSize, formatDateTime, formatRelative, formatError, getParentPath, normalizePath, accessTimeReliable } from './utils/format.js'
 import { searchGlobal } from './utils/globalSearchApi.js'
 
@@ -86,6 +87,11 @@ const paletteOpen = ref(false)
 const diagnosticsOpen = ref(false)
 const diagnosticsText = ref('')
 const aboutOpen = ref(false)
+/** 关闭主窗口的确认框：后端按 ui-prefs 决定「询问」，它会发 close-requested 让这里弹选择 */
+const closeAskOpen = ref(false)
+/** 勾选后写入后端偏好，下次关闭不再询问 */
+const closeRemember = ref(false)
+const closeBusy = ref(false)
 const snapshotCount = ref(0)
 const scanPhase = ref({ phase: '', message: '' })
 const history = ref([])
@@ -101,6 +107,8 @@ const searching = ref(false)
 const searchElapsed = ref(0)
 const searchTotal = ref(0)
 const searchTruncated = ref(false)
+/** 命中总数被后端封顶（显示「N+」而不是精确值） */
+const searchTotalCapped = ref(false)
 const searchLoadingMore = ref(false)
 const searchExporting = ref(false)
 /* MCP（AI 客户端接入）状态与配置 */
@@ -140,6 +148,7 @@ async function runGlobalSearch(q, { append = false } = {}) {
     searchResults.value = []
     searchTotal.value = 0
     searchTruncated.value = false
+  searchTotalCapped.value = false
   }
   // 序号必须发请求前自增并留住：响应回来时才发现不是最新，整份丢弃
   const my = ++searchSeq
@@ -169,6 +178,7 @@ async function runGlobalSearch(q, { append = false } = {}) {
     else searchResults.value = rows
     searchTotal.value = res.total
     searchTruncated.value = res.truncated
+    searchTotalCapped.value = !!res.totalCapped
     searchElapsed.value = Math.round(performance.now() - t0)
 
     if (!res.ready) {
@@ -554,6 +564,7 @@ async function startWatch() {
     await invoke('watch_start', { path: currentPath.value, intervalSecs: settings.watch.intervalSecs })
     watchOn.value = true
     watchDir.value = currentPath.value
+    syncTrayWatch()
     resetWatchChanges()
     // 流水属于"这一次监听"：重新开启就是重新开始记，不带上一次会话的残留
     clearWatchStream()
@@ -571,6 +582,7 @@ async function stopWatch({ silent = false } = {}) {
   if (!watchOn.value) return
   watchOn.value = false
   watchDir.value = ''
+  syncTrayWatch()
   resetWatchChanges()
   // 关掉监听就没有事件源了：留着旧流水会让人以为还在收
   clearWatchStream()
@@ -580,6 +592,41 @@ async function stopWatch({ silent = false } = {}) {
     // 关闭失败要能看见：否则后端 daemon 还在跑，用户以为已经停了
     if (!silent) toasts.err('关闭监听失败：' + formatError(e))
   }
+}
+
+/** 把监听状态同步给托盘（图标 / tooltip / 菜单状态行都由后端一处刷新） */
+function syncTrayWatch() {
+  invoke('tray_set_watch_state', { watching: watchOn.value, path: watchOn.value ? watchDir.value : null })
+    .catch(() => {})
+}
+
+/** 关闭确认框的两种选择；勾了"记住"就写进后端偏好 */
+async function answerClose(action) {
+  if (closeBusy.value) return
+  closeBusy.value = true
+  try {
+    if (closeRemember.value) {
+      const prefs = await invoke('set_close_action', { action })
+      applyUiPrefs(prefs)
+    }
+    closeAskOpen.value = false
+    if (action === 'quit') { await invoke('quit_app') } else { await invoke('hide_to_tray') }
+  } catch (e) {
+    toasts.err('操作失败：' + formatError(e))
+  } finally {
+    closeBusy.value = false
+  }
+}
+
+/** 后端偏好 → 界面镜像（设置面板与这里共用同一份状态） */
+function applyUiPrefs(prefs) {
+  if (!prefs) return
+  if (prefs.closeAction) settings.shell.closeAction = prefs.closeAction
+  if (typeof prefs.trayWatchIndicator === 'boolean') settings.shell.trayWatchIndicator = prefs.trayWatchIndicator
+}
+
+async function loadUiPrefs() {
+  try { applyUiPrefs(await invoke('get_ui_prefs')) } catch (e) { /* 首次运行/旧版本：保持默认 */ }
 }
 
 function toggleWatch() {
@@ -778,11 +825,23 @@ function onContextPick(id) {
   else if (id === 'searchHere') searchHereInDir(item.path)
   else if (id === 'globalSearch') { paletteSeed.value = item.name; paletteOpen.value = true }
   else if (id === 'dupes') { mainView.value = 'reclaim' }
-  else if (id === 'snapshot') saveSnapshot(currentPath.value)
+  // 快照目标必须跟着右键的那一项：搜索结果可能根本不在当前浏览目录里，
+  // 用 currentPath 会静默保存成「另一个目录的快照」，用户完全察觉不到。
+  else if (id === 'snapshot')
+    saveSnapshot(item.isDir ? item.path : getParentPath(item.path) || currentPath.value)
 }
 
 /** 关闭命令面板并清空预填词。paletteSeed 只应由右键「全局搜索同名文件」写入，
  *  用完必须清掉，否则之后每次 Ctrl+K 都会带着上次的文件名并自动发起搜索。 */
+/** 状态栏点了「有新版本」：直接打开关于页，那里有版本对比与发布页入口 */
+function openUpdate() {
+  aboutOpen.value = true
+}
+
+async function openReleasePage() {
+  try { await invoke('open_path', { path: updateState.value.url }) } catch (e) { toasts.err('打开失败：' + formatError(e)) }
+}
+
 function openPalette() {
   paletteSeed.value = ''
   paletteOpen.value = true
@@ -849,6 +908,14 @@ async function restartAsAdmin() {
     toasts.err('重启失败：' + formatError(e))
   }
 }
+async function cancelIndexBuild() {
+  try {
+    await invoke('global_search_cancel_build')
+    toasts.info('已请求取消：正在跑的 MFT 扫描会在下一批检查点退出')
+  } catch (e) {
+    toasts.err('取消失败：' + formatError(e))
+  }
+}
 async function indexAction() {
   if (gs.loading.value) {
     toasts.warn('索引正在构建中，请等当前任务完成')
@@ -866,6 +933,19 @@ async function indexAction() {
 /** 右下角进度卡：构建/载入中显示进度；就绪后若某盘增量窗口失效则提示重建 */
 const indexBusy = computed(() => gs.loading.value)
 const indexStaleDrives = computed(() => gs.usnStaleDrives.value || [])
+
+/** 索引年龄的可读文案：自动重建只看得到「重建中」，用户需要知道之前的索引有多旧 */
+const indexAgeLabel = computed(() => {
+  const secs = gs.indexAgeSecs.value || 0
+  if (!secs) return ''
+  if (secs < 3600) return Math.max(1, Math.round(secs / 60)) + ' 分钟前'
+  if (secs < 86400) return Math.round(secs / 3600) + ' 小时前'
+  return Math.round(secs / 86400) + ' 天前'
+})
+/** 索引是否已经旧到会漏搜（增量失效 + 超过 6 小时） */
+const indexLooksStale = computed(
+  () => indexStaleDrives.value.length > 0 && (gs.indexAgeSecs.value || 0) > 6 * 3600
+)
 
 /**
  * 索引构建已用时长（秒）。
@@ -912,7 +992,8 @@ const indexProgressText = computed(() => {
   const progress = gs.state.progress
   let base
   if (progress?.phase === 'loading-persisted') {
-    base = '正在载入索引缓存…'
+    const loadedCount = progress?.scanned || gs.state.index?.data?.scanned || 0
+    base = loadedCount > 0 ? '正在载入索引缓存 · 已读 ' + loadedCount.toLocaleString() + ' 条' : '正在载入索引缓存…'
   } else {
     const drive = progress?.drive || gs.state.index?.data?.drive || ''
     const scanned = progress?.scanned || gs.state.index?.data?.scanned || 0
@@ -964,6 +1045,7 @@ const commands = computed(() => [
   { id: 'dupes', label: '可回收视图：重复文件', icon: 'dupes', keywords: 'duplicate same 重复' },
   { id: 'dev', label: '可回收视图：开发缓存', icon: 'dev', keywords: 'node_modules target cache 开发' },
     { id: 'panel-dir', label: '检查器：目录走势与快照', icon: 'folder', keywords: 'panel dir 目录 快照' },
+    { id: 'index-cancel', label: '取消索引构建', icon: 'xc', keywords: 'cancel index 取消 索引' },
   { id: 'view-files', label: '主视图：文件', icon: 'folder', keywords: 'view files 文件' },
   { id: 'view-growth', label: '主视图：增长', icon: 'up', keywords: 'view growth 增长' },
   { id: 'view-reclaim', label: '主视图：可回收', icon: 'tray', keywords: 'view reclaim 可回收 清理' },
@@ -991,6 +1073,7 @@ function runCommand(id) {
     dupes: () => { mainView.value = 'reclaim' },
     dev: () => { mainView.value = 'reclaim' },
     'panel-dir': () => { panelVisible.value = true; panelTab.value = 'dir' },
+    'index-cancel': () => { invoke('global_search_cancel_build').catch(() => {}); toasts.info('已请求取消索引构建') },
     'view-files': () => { mainView.value = 'files' },
     'view-growth': () => { mainView.value = 'growth' },
     'view-reclaim': () => { mainView.value = 'reclaim' },
@@ -1086,6 +1169,7 @@ function onTrayAction(id) {
 
 let unlistenPhase = null
 let unlistenTray = null
+let unlistenClose = null
 let mcpTimer = null
 async function loadHistory() {
   try { history.value = (await invoke('get_history_summary')) || [] } catch (e) { history.value = [] }
@@ -1131,6 +1215,7 @@ onMounted(async () => {
   }
   try {
     unlistenTray = await listen('tray-action', (ev) => onTrayAction(String(ev.payload || '')))
+    unlistenClose = await listen('close-requested', () => { closeRemember.value = false; closeAskOpen.value = true })
   } catch (e) {
     unlistenTray = null
   }
@@ -1140,6 +1225,10 @@ onMounted(async () => {
   startMcpPolling()
   document.addEventListener('visibilitychange', onVisibilityChange)
   try { isAdmin.value = await invoke('is_admin') } catch (e) { isAdmin.value = false }
+  await loadUiPrefs()
+  // 启动后延迟检查更新：不阻塞任何启动路径，也不在失败时打扰用户（只有手动检查才提示错误）
+  setTimeout(() => { checkUpdate().catch(() => {}) }, 4000)
+  syncTrayWatch()
 })
 
 onUnmounted(() => {
@@ -1158,6 +1247,10 @@ onUnmounted(() => {
   if (unlistenTray) {
     unlistenTray()
     unlistenTray = null
+  }
+  if (unlistenClose) {
+    unlistenClose()
+    unlistenClose = null
   }
   // 卸载后进程里可能还留着 watch daemon：显式收尾，别让监听泄漏到下一次启动
   if (watchOn.value) {
@@ -1332,12 +1425,14 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
             :results="searchResults"
             :total="searchTotal"
             :truncated="searchTruncated"
+            :total-capped="searchTotalCapped"
             :loading="searching"
             :loading-more="searchLoadingMore"
             :exporting="searchExporting"
             :elapsed-ms="searchElapsed"
             :index-count="gs.indexMeta.value ? (gs.indexMeta.value.fileCount || 0) + (gs.indexMeta.value.dirCount || 0) : 0"
             :index-partial="!!gs.indexMeta.value?.partial"
+            :index-stale="indexLooksStale"
             :scope="scopeLabel"
             @open="openSearchResult"
             @navigate="navigate"
@@ -1445,6 +1540,9 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       :mcp="mcpStatus && mcpStatus.enabled === false ? null : mcpStatus"
       @mcp-config="openMcpConfig"
       @restart-admin="restartAsAdmin"
+      :version="currentVersion"
+      :update="updateState"
+      @open-update="openUpdate"
       @index-action="indexAction"
       @diagnostics="showDiagnostics"
     />
@@ -1469,12 +1567,41 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
       <pre class="mono-block">{{ diagnosticsText }}</pre>
     </UiModal>
 
+    <UiModal :open="closeAskOpen" title="关闭 FlashDir" width="520px" @close="closeAskOpen = false">
+      <div class="section-note" style="margin-bottom:var(--s-4);line-height:1.8">
+        关闭主窗口后要怎么做？选「最小化到托盘」后，监听、索引与 MCP 端点都会继续运行，
+        图标留在任务栏右下角；只有选「直接退出」才会真正结束进程。
+      </div>
+      <div class="chips" style="margin:0 0 var(--s-4)">
+        <button class="btn primary" :disabled="closeBusy" @click="answerClose('tray')">
+          <Icon name="panel" :size="14" />最小化到托盘
+        </button>
+        <button class="btn" :disabled="closeBusy" @click="answerClose('quit')">
+          <Icon name="x" :size="14" />直接退出
+        </button>
+      </div>
+      <button class="opt-check" :class="{ on: closeRemember }" :aria-pressed="closeRemember" @click="closeRemember = !closeRemember">
+        <span class="box" aria-hidden="true" />
+        记住我的选择（之后可在「设置 → 启动与窗口」里修改）
+      </button>
+    </UiModal>
     <UiModal :open="aboutOpen" title="关于 FlashDir" width="620px" @close="aboutOpen = false">
       <div style="display:flex;gap:14px;align-items:flex-start">
         <span style="color:var(--accent-text);flex:0 0 auto"><Icon name="mark" :size="30" /></span>
         <div style="min-width:0">
           <div style="font-weight:600;font-size:var(--fs-md);margin-bottom:2px">磁盘可观测性工具</div>
-          <div class="section-note" style="margin-bottom:8px">FlashDir 3.5.5 · Windows x64</div>
+          <div class="section-note" style="margin-bottom:8px">FlashDir v{{ currentVersion }} · Windows x64</div>
+          <div class="chips" style="margin:0 0 10px">
+            <span v-if="updateState.hasUpdate" class="pill up">有新版本 v{{ updateState.latest }}</span>
+            <span v-else-if="updateState.checked && !updateState.error" class="pill down">已是最新</span>
+            <span v-else-if="updateState.error" class="pill neutral" :title="updateState.error">检查失败</span>
+            <button class="chip" :disabled="updateState.loading" @click="checkUpdate({ force: true })">
+              <span v-if="updateState.loading" class="spinner" />{{ updateState.loading ? '检查中…' : '检查更新' }}
+            </button>
+            <button v-if="updateState.hasUpdate" class="chip" @click="openReleasePage">
+              <Icon name="external" :size="13" />打开发布页
+            </button>
+          </div>
           <p class="section-note" style="margin:0 0 8px">
             NTFS MFT 直读扫描、USN 增量刷新、目录级历史（这段时间哪些文件夹变大 / 变小）、
             实时变更监听（落到具体文件）、跨盘全局搜索、文件级快照对比、重复文件检测、
@@ -1551,10 +1678,15 @@ watch(loading, (v) => { if (!v) scanPhase.value = { phase: '', message: '' } })
         <div class="idx-row"><span class="dot warn" /><b>索引构建中</b><span class="idx-dim">{{ indexProgressText }}</span></div>
         <div class="idx-track"><i /></div>
         <div class="idx-dim">构建期间搜索仍可用（结果为已索引部分）</div>
+        <div class="idx-actions"><button class="btn ghost sm" @click="cancelIndexBuild">取消构建</button></div>
       </template>
       <template v-else>
-        <div class="idx-row"><span class="dot warn" /><b>索引可能不完整</b></div>
-        <div class="idx-dim">{{ indexStaleDrives.join('、') }} 盘有未纳入索引的历史变更</div>
+        <div class="idx-row">
+          <span class="dot warn" />
+          <b>{{ indexLooksStale ? '索引已陈旧' : '索引可能不完整' }}</b>
+          <span v-if="indexAgeLabel" class="idx-dim">· 上次构建 {{ indexAgeLabel }}</span>
+        </div>
+        <div class="idx-dim">{{ indexStaleDrives.join('、') }} 盘的 USN 增量已失效，新建/改名的文件可能搜不到（正在自动重建）</div>
         <div class="idx-actions">
           <button class="btn sm" @click="indexAction">重建索引</button>
           <button class="btn ghost sm" @click="syncIndexNow">立即同步</button>

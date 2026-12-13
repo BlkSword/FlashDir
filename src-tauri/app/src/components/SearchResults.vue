@@ -8,11 +8,15 @@ const props = defineProps({
   results: { type: Array, default: () => [] },
   total: { type: Number, default: 0 },
   truncated: { type: Boolean, default: false },
+  /** 命中总数被封顶：total 只是下限，显示成「N+」 */
+  totalCapped: { type: Boolean, default: false },
   loading: { type: Boolean, default: false },
   loadingMore: { type: Boolean, default: false },
   elapsedMs: { type: Number, default: 0 },
   indexCount: { type: Number, default: 0 },
   indexPartial: { type: Boolean, default: false },
+  /** 索引增量已失效（可能漏搜新建文件） */
+  indexStale: { type: Boolean, default: false },
   scope: { type: String, default: '' },
   exporting: { type: Boolean, default: false },
 })
@@ -126,7 +130,7 @@ function onScrollLoad() {
       <span class="pill accent">全盘搜索</span>
       <span class="q">{{ query }}</span>
       <span class="badge" :class="results.length ? 'ok' : 'warn'">
-        命中 {{ (total || results.length).toLocaleString() }} 项
+        命中 {{ (total || results.length).toLocaleString() }}{{ totalCapped ? '+' : '' }} 项
       </span>
       <span class="meta">
         索引 {{ indexCount.toLocaleString() }} 项<template v-if="indexPartial">（部分目录）</template>
@@ -154,6 +158,7 @@ function onScrollLoad() {
       <div v-else-if="!rows.length" class="empty">
         <Icon name="search" :size="26" />
         <span class="t">没有匹配的条目</span>
+        <span v-if="indexStale" class="hint warn-line">索引的增量更新已失效，新建或改名的文件可能不在索引里；应用会自动重建一次，也可以现在手动重建。</span>
         <span class="hint">
           语法：<span class="mono">ext:zip</span> · <span class="mono">size:&gt;1GB</span> ·
           <span class="mono">dir:node_modules</span> · <span class="mono">!tmp</span> ·
@@ -189,7 +194,7 @@ function onScrollLoad() {
     <div class="tfoot">
       <span>
         <template v-if="total > results.length">
-          共 <b>{{ total.toLocaleString() }}</b> 项命中 · 已加载 <b>{{ results.length.toLocaleString() }}</b> 项 · 滚到底部或点「加载更多」
+          共 <b>{{ total.toLocaleString() }}{{ totalCapped ? '+' : '' }}</b> 项命中 · 已加载 <b>{{ results.length.toLocaleString() }}</b> 项 · 滚到底部或点「加载更多」
         </template>
         <template v-else>共 <b>{{ results.length.toLocaleString() }}</b> 项命中</template>
       </span>

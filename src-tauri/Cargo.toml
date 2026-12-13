@@ -1,6 +1,6 @@
 [package]
 name = "flashdir"
-version = "3.5.5"
+version = "3.5.6"
 edition = "2021"
 description = "Windows disk observability platform: NTFS MFT/USN scanning, cross-volume file search, directory analysis and snapshot diffing"
 
@@ -52,6 +52,8 @@ windows-sys = { version = "0.52", features = [
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # 开机自启：读写 HKCU 的 Run 键
+    "Win32_System_Registry",
 ] }
 
 [profile.release]

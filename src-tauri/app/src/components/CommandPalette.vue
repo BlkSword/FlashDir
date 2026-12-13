@@ -24,6 +24,8 @@ const searching = ref(false)
 const searchNote = ref('')
 /** 命中总数（可能远大于面板显示的条数） */
 const totalHits = ref(0)
+/** 命中总数是否被封顶（后端 cap）*/
+const totalCapped = ref(false)
 const inputRef = ref(null)
 let timer = null
 let seq = 0
@@ -66,6 +68,7 @@ const runSearch = async () => {
   searching.value = true
   searchNote.value = ''
   totalHits.value = 0
+  totalCapped.value = false
   try {
     const res = await searchGlobal(query, { limit: settings.search.limit })
     if (my !== seq) return
@@ -75,6 +78,7 @@ const runSearch = async () => {
     else if (settings.search.sort === 'name') rows = rows.slice().sort((a, b) => a.name.localeCompare(b.name))
     results.value = rows
     totalHits.value = res.total || res.results.length
+    totalCapped.value = !!res.totalCapped
     if (!res.ready) {
       searchNote.value = '全局索引尚未就绪，正在后台构建；稍后重试或按 Ctrl+K 运行“建立全局索引”'
     } else if (res.total > res.results.length) {
@@ -207,7 +211,7 @@ const onKey = (e) => {
         <span><kbd>Tab</kbd> 命令模式</span>
         <span><kbd>Esc</kbd> 关闭</span>
         <span v-if="!isCommandMode && totalHits > 0">
-          共 <b class="mono">{{ totalHits.toLocaleString() }}</b> 项命中
+          共 <b class="mono">{{ totalHits.toLocaleString() }}{{ totalCapped ? '+' : '' }}</b> 项命中
           <template v-if="totalHits > items.length"> · <kbd>Ctrl</kbd>+<kbd>Enter</kbd> 查看全部</template>
         </span>
         <span class="sp"></span>

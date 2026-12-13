@@ -236,3 +236,63 @@ truncate），必须补 `VACUUM`，否则首次迁移会把库从 995MB 撑到 *
 现状成本（供评估收益）：任何一条变更都会克隆全量条目进 `HashMap`、重算所有祖先体积、
 重新排序、整块重写 blob（`C:/` 一份 370 MB）——这是 `MAX_USN_CHANGES=1200` 阈值与
 "约 1.67ms/条"的来源。就地化后应能降到"只改受影响的条目 + 沿父链增量更新体积"。
+
+## 4.3 检索链路优化（3.5.6）
+
+三项改动，全部不改语义（结果集与命中判定不变），只改「谁先算、算几次、在哪个线程算」。
+
+| 改动 | 位置 | 原理 |
+|---|---|---|
+| 本地目录过滤并行化 | `commands.rs` `scan_directory_paged` | 过滤整份目录结果（百万级）是**每次按键**都要付的成本，旧实现是串行 `for`。改 `par_iter()`，`IndexedParallelIterator::collect` 保序，维持「已按 size 降序」的隐式不变量与分页顺序 |
+| needle 大小写特征预编译 | `SearchFilter::new` + `contains_ignore_case_known_ascii_pre` | `has_cased_char(needle)` 的答案在整次查询里是常量，旧实现每条目算一次（310 万条 = 310 万次白算） |
+| 条件按求值成本重排 | `sort_filters_by_cost` | AND 可交换，顺序只影响短路位置。按 `type/size/mtime`(O(1)) → `ext` → 文件名级 → 整条路径 → 通配 排序。低成本的先算在期望上弱优：全放行也只多一次整数比较 |
+| 命中总数封顶 | `TOTAL_COUNT_CAP`（100 万） | 总数只用于文案，不参与排序分页。超过封顶后停止累加，IPC 返回 `totalCapped: true`，界面显示「N+」 |
+
+### 契约与测试
+
+- `test_filter_order_is_cost_based`：固定「按成本升序」这条契约，防止昂贵的路径扫描被排回 O(1) 谓词之前。
+- `test_filter_order_does_not_change_matching`：同一组条件正序 / 逆序对同一批条目判定必须一致（重排不得改变语义）。
+- 既有 `search_semantics_equivalence_under_random_mutations`、`dir_query_equivalence_under_random_mutations` 继续覆盖随机变异下的结果等价。
+- 解析顺序相关的老断言（`test_parse_search_filter_text_and_ext` / `_mtime_and_dir`）改为集合语义 + 新契约断言，不再依赖书写顺序。
+
+### 基准
+
+`bench_search_optimizations`（默认 ignored，需 `cargo test --release --lib -- --ignored bench_search_optimizations --nocapture`）
+在 100 万条合成索引上直接对比：串行 vs 并行过滤、成本序 vs 逆序、以及几个典型查询的端到端耗时。
+
+### 明确不做的
+
+| 想法 | 结论 | 原因 |
+|---|---|---|
+| `ext:` 扩展名倒排 | 未采用（按需求取舍：不用内存换速度） | 能把这类型查询降到 <1ms，但需在 upsert/删除/载入/USN 增量四处维护 postings 不变式 |
+| Top-K tie-break 改哈希指纹 | 未采用 | 分数已含 `size`（`base + entry.size`），而体积几乎总是不同 → 整数比较已足够，字符串 tie-break 极少触发，收益接近 0 |
+| n-gram 子串索引 | 不建议 | 维护成本与 `dir:` 段倒排同级（数千万 postings），而 contains 当前地板仅 8ms |
+
+### 实测（release，100 万条合成索引）
+
+`bench_search_optimizations` 的对照结果 —— 同一批数据、同一次运行内直接比较新旧行为：
+
+| 场景 | 旧行为 | 新行为 | 加速 |
+|---|---|---|---|
+| 本地目录过滤（100 万条，`report`） | 串行 31.6 ms | 并行 9.0 ms | **3.5x** |
+| 条件顺序 `report ext:zip size:>1GB` | 逆序 9.8 ms | 成本序 2.0 ms | **4.8x** |
+| 条件顺序 `dir:node_modules report size:>1GB ext:rs` | 逆序 33.2 ms | 成本序 2.3 ms | **14.7x** |
+| 端到端 `report` K=60 | — | 11.0 ms（命中 125,004） | — |
+| 端到端 `report` K=1000 | — | 13.5 ms | — |
+| 端到端 `dir:node_modules` K=60 | — | 35.0 ms（命中 142,856） | — |
+| 端到端 `size:>1GB ext:zip` K=60 | — | 3.3 ms | — |
+
+> 注：合成索引的条件分布（`size:>1GB` 命中 0 条）比真实索引更"选择性"，因此重排收益偏乐观；
+> 真实盘上带体积/类型条件的查询预期落在 1.5–5x。并行过滤的 3.5x 与数据分布无关，只取决于核数。
+
+### 验证状态
+
+| 项 | 结果 |
+|---|---|
+| `cargo test --release --lib` | **163 通过 / 0 失败**（含两条新契约测试） |
+| `bench_search_optimizations` | 已运行，见上表 |
+| 前端构建 | `index-Dgj0SbDZ.js` / `index-iU74-6FM.css` |
+| 二进制 | `flashdir.exe` 11.29 MB · `cli.exe` 3.51 MB（内嵌当前前端，`--selftest` 13 项通过） |
+
+> 清理记录：删除 `target/debug`（1.71 GB）与 `target/release` 中间产物后，C 盘可用从 2.15 GB 回升到 3.91 GB，
+> 全量重编后剩余 3.47 GB。

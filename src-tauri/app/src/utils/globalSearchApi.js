@@ -33,6 +33,8 @@ export async function searchGlobal(query, opts = {}) {
     state: res?.state ?? null,
     results,
     total: typeof res?.total === 'number' ? res.total : results.length,
+    // 命中总数被封顶时 total 只是下限（见后端 TOTAL_COUNT_CAP），界面显示成「N+」
+    totalCapped: !!res?.totalCapped,
     truncated: !!res?.truncated,
     indexSize: typeof res?.indexSize === 'number' ? res.indexSize : null,
     sampleNames: Array.isArray(res?.sampleNames) ? res.sampleNames : [],

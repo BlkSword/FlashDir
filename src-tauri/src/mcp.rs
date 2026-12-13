@@ -703,6 +703,12 @@ pub async fn call_tool(name: &str, args: &Value) -> Result<Value, String> {
                         "driveCount": meta.drive_count,
                         "partial": meta.partial,
                         "failedDrives": meta.failed_drives.iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+                        // 索引新鲜度：USN 增量失效时索引会停在构建那一刻，
+                        // 「明明有的文件搜不到」几乎都能从这里一眼看出来
+                        "builtAt": meta.built_at,
+                        "ageSecs": meta.index_age_secs,
+                        "usnLastSync": meta.usn_last_sync,
+                        "usnStaleDrives": meta.usn_stale_drives,
                     })),
                 ),
                 crate::global_search::IndexState::Loading { drive, scanned } => (

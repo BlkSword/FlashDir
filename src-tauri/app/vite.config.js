@@ -1,6 +1,11 @@
 import { defineConfig } from 'vite'
 import vue from '@vitejs/plugin-vue'
 import { visualizer } from 'rollup-plugin-visualizer'
+import { readFileSync } from 'node:fs'
+
+// 版本号只有一处真相：src-tauri/tauri.conf.json。构建时注入，界面直接读 __APP_VERSION__，
+// 不再需要在多个文件里手改版本字符串。
+const appVersion = JSON.parse(readFileSync(new URL('../tauri.conf.json', import.meta.url), 'utf8')).version
 
 // https://vitejs.dev/config/
 export default defineConfig(({ mode }) => {
@@ -126,7 +131,8 @@ export default defineConfig(({ mode }) => {
     cacheDir: '../node_modules/.vite',
     // 定义全局常量
     define: {
-      __VUE_OPTIONS_API__: false,  // 禁用 Options API 以减小包体积
+      __APP_VERSION__: JSON.stringify(appVersion),
+    __VUE_OPTIONS_API__: false,  // 禁用 Options API 以减小包体积
       __VUE_PROD_DEVTOOLS__: false,  // 生产环境禁用 devtools
     },
     // ESBuild 优化

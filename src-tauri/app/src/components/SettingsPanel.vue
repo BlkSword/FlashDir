@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { invoke } from '@tauri-apps/api/core'
 import Icon from './Icon.vue'
 import { settings, updateSettings, resetSettings } from '../composables/useSettings.js'
@@ -7,10 +7,10 @@ import { useTheme } from '../composables/useTheme.js'
 import { formatError } from '../utils/format.js'
 import { parsePatterns } from '../utils/pattern.js'
 
-// 设置面板：左侧分区（外观 / 文件 / 搜索 / 可回收 / 增长 / 监听 / MCP），
+// 设置面板：分区 = 启动与窗口 / 外观 / 文件 / 搜索 / 可回收 / 增长与监听 / MCP，
 // 每行一个开关或数值，全部写到 useSettings 的同一份持久化状态里。
 // 新增选项 = 在 useSettings.DEFAULTS 加字段 + 在这里加一行 + 在消费点读它。
-const emit = defineEmits(['open-mcp-config', 'copy', 'mcp-changed'])
+const emit = defineEmits(['open-mcp-config', 'copy', 'mcp-changed', 'error'])
 const { mode: themeMode } = useTheme()
 
 const mcp = ref(null)
@@ -27,7 +27,6 @@ async function loadMcp() {
     mcpError.value = formatError(e)
   }
 }
-onMounted(loadMcp)
 
 async function applyMcp(patch) {
   mcpBusy.value = true
@@ -52,6 +51,67 @@ const setNum = (section, key, value, min, max) => {
   const v = Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : settings[section][key]
   updateSettings({ [section]: { [key]: v } })
 }
+/** 窗口与托盘偏好：真相在后端（~/.flashdir/ui-prefs.json），这里是镜像 */
+const autostart = reactive({ on: false, supported: true, exePath: '' })
+const autostartBusy = ref(false)
+
+async function loadAutostart() {
+  try {
+    const st = await invoke('get_autostart')
+    autostart.on = !!st?.enabled
+    autostart.exePath = st?.exePath || ''
+    autostart.supported = true
+  } catch (e) {
+    autostart.supported = false
+  }
+}
+onMounted(() => { loadMcp(); loadAutostart(); loadUiPrefs() })
+
+async function toggleAutostart() {
+  if (autostartBusy.value) return
+  autostartBusy.value = true
+  try {
+    const st = await invoke('set_autostart', { enabled: !autostart.on })
+    autostart.on = !!st?.enabled
+    autostart.exePath = st?.exePath || autostart.exePath
+  } catch (e) {
+    emit('error', '设置开机自启失败：' + formatError(e))
+  } finally {
+    autostartBusy.value = false
+  }
+}
+
+function applyUiPrefs(prefs) {
+  if (!prefs) return
+  if (prefs.closeAction) settings.shell.closeAction = prefs.closeAction
+  if (typeof prefs.trayWatchIndicator === 'boolean') settings.shell.trayWatchIndicator = prefs.trayWatchIndicator
+}
+
+async function loadUiPrefs() {
+  try { applyUiPrefs(await invoke('get_ui_prefs')) } catch (e) { /* 旧版本后端：保持默认 */ }
+}
+
+async function setCloseAction(action) {
+  const prev = settings.shell.closeAction
+  settings.shell.closeAction = action
+  try {
+    applyUiPrefs(await invoke('set_close_action', { action }))
+  } catch (e) {
+    settings.shell.closeAction = prev
+    emit('error', '保存关闭行为失败：' + formatError(e))
+  }
+}
+
+async function toggleTrayIndicator() {
+  const next = !settings.shell.trayWatchIndicator
+  settings.shell.trayWatchIndicator = next
+  try {
+    applyUiPrefs(await invoke('set_tray_watch_indicator', { on: next }))
+  } catch (e) {
+    settings.shell.trayWatchIndicator = !next
+    emit('error', '切换托盘指示失败：' + formatError(e))
+  }
+}
 const themeOptions = [
   { v: 'auto', label: '跟随系统' },
   { v: 'dark', label: '深色' },
@@ -62,6 +122,47 @@ const applyTheme = (v) => { themeMode.value = v }
 
 <template>
   <div class="settings">
+    <section class="set-sec">
+      <span class="label">启动与窗口</span>
+      <div class="set-row">
+        <div class="txt">
+          <div class="k">开机自启</div>
+          <div class="d">写入当前用户的启动项（HKCU\…\Run），登录后自动启动到托盘；卸载/移动程序后在这里关一次即可清掉旧项。</div>
+        </div>
+        <div class="ctl">
+          <span v-if="autostartBusy" class="spinner" />
+          <button class="switch" :class="{ on: autostart.on }" role="switch" :aria-checked="autostart.on"
+            :disabled="autostartBusy || !autostart.supported" @click="toggleAutostart" />
+        </div>
+      </div>
+      <div v-if="autostart.exePath" class="section-note" style="margin:-4px 0 var(--s-2)">
+        当前程序：<span class="mono">{{ autostart.exePath }}</span>
+      </div>
+      <div class="set-row">
+        <div class="txt">
+          <div class="k">关闭主窗口时</div>
+          <div class="d">「每次询问」是默认行为：首次关闭会弹选择框，勾选记住后按选定的方式执行。</div>
+        </div>
+        <div class="ctl">
+          <div class="seg">
+            <button :class="{ on: settings.shell.closeAction === 'ask' }" @click="setCloseAction('ask')">每次询问</button>
+            <button :class="{ on: settings.shell.closeAction === 'tray' }" @click="setCloseAction('tray')">最小化到托盘</button>
+            <button :class="{ on: settings.shell.closeAction === 'quit' }" @click="setCloseAction('quit')">直接退出</button>
+          </div>
+        </div>
+      </div>
+      <div class="set-row">
+        <div class="txt">
+          <div class="k">托盘显示监听状态</div>
+          <div class="d">监听开启时，托盘图标右下角出现强调色圆点，tooltip 与菜单首行显示「正在监听 · 目录」。关闭后托盘保持静态样式。</div>
+        </div>
+        <div class="ctl">
+          <button class="switch" :class="{ on: settings.shell.trayWatchIndicator }" role="switch"
+            :aria-checked="settings.shell.trayWatchIndicator" @click="toggleTrayIndicator" />
+        </div>
+      </div>
+    </section>
+
     <section class="set-sec">
       <span class="label">外观</span>
       <div class="set-row">

@@ -305,8 +305,8 @@ node docs/design/audit/run-audit.mjs \
 | 命令面板 | 238 | 0 | 0 | 0 | 0 | 0 / 34 | 0 |
 | 全盘搜索 | 133 | 0 | 0 | 0 | 0 | 0 / 31 | 0 |
 | 可回收 · 自定义匹配 | 168 | 0 | 0 | 0 | 0 | 0 / 41 | 0 |
-| 设置 · 深色 | 283 | 0 | 0 | 0 | 0 | 0 / 70 | 0 |
-| 设置 · 浅色 | 283 | 0 | 0 | 0 | 0 | 0 / 70 | 0 |
+| 设置 · 深色 | 295 | 0 | 0 | 0 | 0 | 0 / 75 | 0 |
+| 设置 · 浅色 | 295 | 0 | 0 | 0 | 0 | 0 / 75 | 0 |
 | 文件 · 1200×800 | 223 | 0 | 0 | 0 | 0 | 0 / 37 | 0 |
 | 文件 · 1024×768 | 223 | 0 | 0 | 0 | 0 | 0 / 37 | 0 |
 | 紧凑密度（26px 行） | 223 | 0 | 0 | 0 | 0 | 0 / 37 | 0 |
@@ -346,6 +346,8 @@ node docs/design/audit/run-audit.mjs \
 | 可回收 · 自定义匹配 | — | [after/19-reclaim-custom.png](shots/after/19-reclaim-custom.png) |
 | 设置 · 可回收段（深色） | — | [after/20-settings-reclaim.png](shots/after/20-settings-reclaim.png) |
 | 设置 · 可回收段（浅色） | — | [after/21-settings-reclaim-light.png](shots/after/21-settings-reclaim-light.png) |
+| 关闭确认框（首次关闭） | — | [after/22-close-dialog.png](shots/after/22-close-dialog.png) |
+| 设置 · 启动与窗口 | — | [after/23-settings-startup.png](shots/after/23-settings-startup.png) |
 
 ---
 
@@ -367,8 +369,9 @@ node docs/design/audit/run-audit.mjs \
 | `src/components/Sparkline.vue` | **新增**：SVG 趋势线（面积渐变、起止点、最大单日标注、随净变化取向着色） |
 | `src/composables/useSettings.js` | **新增**：设置的单一持久化源（`localStorage: flashdir.settings.v1`），字段收敛、取值校验、恢复默认 |
 | `src/utils/pattern.js` | **新增**：自定义匹配的名称/通配求值与多行文本解析（`*` 通配、无 `*` 精确匹配、去重限长） |
-| `src/components/SettingsPanel.vue` | **新增**：设置面板（外观 / 文件视图 / 搜索 / 可回收 / 增长与监听 / MCP），共 6 组 21 行 |
+| `src/components/SettingsPanel.vue` | **新增**：设置面板（启动与窗口 / 外观 / 文件视图 / 搜索 / 可回收 / 增长与监听 / MCP），共 7 组 24 行 |
 | `src/components/Icon.vue` | 图标改为显式描边（`class="ic"` + `fill/stroke` 属性），默认取绿色（`--icon-ink`），设置里可切回中性 |
+| `src-tauri/icons/*` | 应用图标（窗口/任务栏/托盘/Store）全部按新强调色 `#d3fb58` 重新光栅化；`tray-watching-32.png` 为监听态变体 |
 | `src/components/{DirTree,Treemap,StatusBar,CommandPalette,SearchResults,ChangeStream,SnapshotCompare,Toasts,UiModal,ContextMenu}.vue` | 模板 + 样式迁移到新令牌与新类名 |
 | `src/App.vue` | 新骨架；新增 `deltaMap` 加载（`dir_history_list` + `dir_history_diff`）；面板标签与快捷键改为新映射；`Ctrl+F` 指向新的统一输入框 |
 
@@ -392,10 +395,13 @@ node docs/design/audit/run-audit.mjs \
 
 ### 10.5 设置项清单（全部真实生效）
 
-设置入口：命令面板「设置」、图标栏底部齿轮。保存于 `localStorage` 的 `flashdir.settings.v1`（MCP 端点仍由后端持久化）。
+设置入口：命令面板「设置」、图标栏底部齿轮。界面设置保存于 `localStorage` 的 `flashdir.settings.v1`；窗口/托盘偏好保存于 `~/.flashdir/ui-prefs.json`（关窗决策发生在 Rust 侧，WebView 可能已销毁）；MCP 端点仍由后端持久化。
 
 | 分组 | 选项 | 取值 | 生效位置 |
 |---|---|---|---|
+| 启动与窗口 | 开机自启 | 开 / 关 | 后端 `autostart`：写 HKCU Run 键 |
+| 启动与窗口 | 关闭主窗口时 | 每次询问 / 最小化到托盘 / 直接退出 | 后端 `ui_prefs`：`CloseRequested` 分支 |
+| 启动与窗口 | 托盘显示监听状态 | 开 / 关 | 后端 `apply_tray_watch_state`：图标 / tooltip / 菜单行 |
 | 外观 | 主题 | 跟随系统 / 深色 / 浅色 | `useTheme` → `data-theme` |
 | 外观 | 图标颜色 | 绿色（默认）/ 中性 | `html[data-icons]` → `--icon-ink` |
 | 外观 | 行密度 | 舒适 30px / 紧凑 26px | `html[data-density]` → `--row-h` |
@@ -417,3 +423,14 @@ node docs/design/audit/run-audit.mjs \
 | MCP | 启用端点 / 端口 / 地址 | 1024–65535 | 后端 `set_mcp_settings` |
 
 新增一个设置的成本：`useSettings.js` 的 `DEFAULTS` + `normalize()` 加字段 → `SettingsPanel.vue` 加一行 → 在消费点读 `settings.x.y`。
+
+### 10.6 窗口与托盘（本次新增）
+
+| 能力 | 实现 | 关键不变量 |
+|---|---|---|
+| 关闭主窗口：询问 / 托盘 / 退出 | `ui_prefs::close_action()` 在 `WindowEvent::CloseRequested` 里分支；「询问」= `prevent_close` + `emit("close-requested")`，界面弹框后调 `hide_to_tray` / `quit_app` | 决策必须在 Rust 侧读：那一刻 WebView 可能已销毁，让前端临时决定既不可靠也闪烁 |
+| 首次关闭的选择框 | 默认 `closeAction = ask`，所以「首次关闭」天然出现；勾选记住后写回 `~/.flashdir/ui-prefs.json` | 偏好文件解析失败一律回默认，不能因为手改坏了导致程序起不来 |
+| 托盘监听状态 | 监听开关变化 → `tray_set_watch_state(watching, path)` → 换图标（右下角强调色圆点）、改 tooltip、改菜单首行文案 | 图标 / tooltip / 菜单三处由一个函数统一刷新，避免三份状态漂移 |
+| 开机自启 | `autostart.rs` 直接读写 `HKCU\…\Run` 的 `FlashDir` 值，不引入插件 | 路径必须加引号（Program Files 带空格）；只删自己那一条；指向当前 exe 才算「已启用」 |
+
+审计（本轮）：「关闭确认框」211 文本元素 / 对比度 0 失败 / 小目标 0；「设置」295 文本元素 / 0 失败 / 0 小目标；文件、增长、可回收、1200×800 均 0 问题。前端新增 7 个回归用例（自定义匹配 4 个 + 设置收敛 3 个），`npm test` 共 10 项全过。

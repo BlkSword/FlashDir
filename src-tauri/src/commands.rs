@@ -6,7 +6,8 @@ use flashdir::global_search::GlobalSearchResponse;
 use crate::AppState;
 use chrono::Utc;
 use std::collections::VecDeque;
-use tauri::{command, State, Emitter};
+use tauri::{command, Emitter, Manager, State};
+use rayon::prelude::*;
 use std::path::PathBuf;
 use tokio::{fs, io::AsyncWriteExt};
 
@@ -198,32 +199,42 @@ pub async fn scan_directory_paged(
     // 只收集引用，避免为过滤/排序克隆整份条目
     // "现在"只取一次：本地过滤是逐条目调用的，Mtime 条件不应每条目读一次时钟。
     let filter_now = chrono::Utc::now().timestamp();
-    let mut filtered: Vec<&flashdir::scan::Item> = Vec::new();
-    for item in view.items() {
-        // MFT 解析失败的占位记录不应展示给用户
-        if item.name.starts_with("<record_") {
-            continue;
-        }
-        let match_path = item
-            .path
-            .as_str()
-            .strip_prefix(root_prefix.as_str())
-            .unwrap_or(item.path.as_str());
-        if use_filter
-            && !flashdir::global_search::item_matches_filters_at(
-                item.name.as_str(),
-                match_path,
-                item.size,
-                item.is_dir,
-                item.mtime,
-                &filters,
-                filter_now,
-            )
-        {
-            continue;
-        }
-        filtered.push(item);
-    }
+    // 过滤整份目录结果（可能是百万级）是**每次按键**都要付的成本：旧实现是串行
+    // for 循环，这里改成 rayon 并行。保持顺序很关键 ——
+    // 1) 下游"已按 size 降序"的隐式不变量依赖条目顺序；
+    // 2) 同分条目的分页顺序要与过滤前一致。
+    // `IndexedParallelIterator::collect` 对 Vec 保序，满足这两条。
+    let mut filtered: Vec<&flashdir::scan::Item> = if use_filter {
+        view.items()
+            .par_iter()
+            .filter(|item| {
+                // MFT 解析失败的占位记录不应展示给用户
+                if item.name.starts_with("<record_") {
+                    return false;
+                }
+                let match_path = item
+                    .path
+                    .as_str()
+                    .strip_prefix(root_prefix.as_str())
+                    .unwrap_or(item.path.as_str());
+                flashdir::global_search::item_matches_filters_at(
+                    item.name.as_str(),
+                    match_path,
+                    item.size,
+                    item.is_dir,
+                    item.mtime,
+                    &filters,
+                    filter_now,
+                )
+            })
+            .collect()
+    } else {
+        // 无过滤条件时同样剔除占位记录（保持与上面完全一致的结果集合）
+        view.items()
+            .par_iter()
+            .filter(|item| !item.name.starts_with("<record_"))
+            .collect()
+    };
 
     // Top 5 大文件必须独立按 size 挑选：
     // 早期实现直接取"当前排序后的前 5 个文件"，用户按名称排序时会拿到错的 Top5。
@@ -386,6 +397,100 @@ pub async fn get_dir_children(path: String) -> Result<Vec<flashdir::scan::Item>,
     }
 
     Ok(children)
+}
+
+// ─── 界面偏好 / 托盘状态 / 开机自启 ─────────────────────────
+// 这三个能力都只有一个真相来源：ui_prefs 与 autostart 模块。
+// 命令层只做「参数收敛 + 错误转字符串」，不给界面留第二份可写状态。
+
+/// 界面偏好（关闭策略 + 托盘指示开关）
+#[command]
+pub fn get_ui_prefs() -> crate::ui_prefs::UiPrefs {
+    crate::ui_prefs::get()
+}
+
+/// 取消正在跑的全局索引构建（与目录扫描共用同一套代际取消语义）
+#[command]
+pub fn global_search_cancel_build() {
+    flashdir::cancel::request();
+}
+/// 关闭确认框选择「直接退出」：走 app.exit，避免托盘让进程悬着
+#[command]
+pub fn quit_app(app: tauri::AppHandle) {
+    // 先摘掉托盘图标再退出：否则 Windows 通知区会留下需要划一下才消失的幽灵图标
+    crate::teardown_tray(&app);
+    app.exit(0);
+}
+
+/// 关闭确认框选择「最小化到托盘」：只隐藏主窗口，进程与索引都留着
+#[command]
+pub fn hide_to_tray(window: tauri::WebviewWindow) -> Result<(), String> {
+    window.hide().map_err(|e| e.to_string())
+}
+/// 设置关闭主窗口时的行为：ask / tray / quit
+#[command]
+pub fn set_close_action(action: String) -> Result<crate::ui_prefs::UiPrefs, String> {
+    let parsed = match action.as_str() {
+        "ask" => crate::ui_prefs::CloseAction::Ask,
+        "tray" => crate::ui_prefs::CloseAction::Tray,
+        "quit" => crate::ui_prefs::CloseAction::Quit,
+        other => return Err(format!("未知的关闭行为：{other}")),
+    };
+    crate::ui_prefs::set_close_action(parsed);
+    Ok(crate::ui_prefs::get())
+}
+
+/// 托盘是否显示「监听中」图标与提示；切换后立刻按当前监听状态重刷一次
+#[command]
+pub fn set_tray_watch_indicator(on: bool, app: tauri::AppHandle) -> crate::ui_prefs::UiPrefs {
+    crate::ui_prefs::set_tray_watch_indicator(on);
+    let (watching, path) = app.state::<AppState>().tray_watch.lock().clone();
+    crate::apply_tray_watch_state(&app, watching, path.as_deref());
+    crate::ui_prefs::get()
+}
+
+/// 界面把「当前是否在监听、监听哪个目录」同步给托盘
+#[command]
+pub fn tray_set_watch_state(app: tauri::AppHandle, watching: bool, path: Option<String>) {
+    crate::apply_tray_watch_state(&app, watching, path.as_deref());
+}
+
+/// 开机自启的当前状态：enabled 表示注册表里那条指向**当前这个 exe**
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutostartState {
+    pub enabled: bool,
+    /// 当前 exe 路径（界面上直接展示，便于用户核对）
+    pub exe_path: String,
+    /// 注册表里现有的命令（排查"指向旧位置"时有用）
+    pub command: String,
+}
+
+fn autostart_state() -> Result<AutostartState, String> {
+    let enabled = crate::autostart::is_enabled()?;
+    let exe = crate::autostart::exe_path()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    Ok(AutostartState {
+        enabled,
+        command: if exe.is_empty() {
+            String::new()
+        } else {
+            crate::autostart::command_line(std::path::Path::new(&exe))
+        },
+        exe_path: exe,
+    })
+}
+
+#[command]
+pub fn get_autostart() -> Result<AutostartState, String> {
+    autostart_state()
+}
+
+#[command]
+pub fn set_autostart(enabled: bool) -> Result<AutostartState, String> {
+    crate::autostart::set_enabled(enabled)?;
+    autostart_state()
 }
 
 #[command]
@@ -968,6 +1073,35 @@ pub async fn global_search_ensure_index(app: tauri::AppHandle) -> Result<(), Str
         return Err("未检测到可扫描的 NTFS 卷（需要管理员权限读取 MFT）".to_string());
     }
 
+    // 构建可取消 + 逐批上报进度：几十万~几百万条时，界面需要看到数字在走；
+    // 取消沿用全局的代际模型（cancel::begin/request），与目录扫描同一套语义。
+    const BUILD_BATCH: usize = 25_000;
+    let build_cancel_id = flashdir::cancel::begin();
+    let progress_app = app.clone();
+    let last_emit = std::sync::atomic::AtomicU64::new(0);
+    let progress_for_batch = |drive: char| {
+        // 限流到约 6 次/秒：entries_len() 要拿一次读锁，高频上报反而拖慢构建
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let prev = last_emit.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(prev) < 160 {
+            return;
+        }
+        last_emit.store(now, std::sync::atomic::Ordering::Relaxed);
+        let _ = progress_app.emit(
+            "global-search-progress",
+            serde_json::json!({
+                "drive": drive.to_string(),
+                "scanned": flashdir::global_search::instance().entries_len(),
+                "phase": "scanning",
+                "done": false,
+            }),
+        );
+    };
+    let _ = &progress_for_batch;
+
     let perf = flashdir::perf::PerformanceMonitor::instance();
     let mut ok_drives: Vec<char> = Vec::new();
     let mut failed_drives: Vec<char> = Vec::new();
@@ -984,11 +1118,17 @@ pub async fn global_search_ensure_index(app: tauri::AppHandle) -> Result<(), Str
                         let count = cached.len();
                         flashdir::global_search::instance().append_scan(drive, &cached);
                         (drive, Some(count))
-} else if let Some(summary) = flashdir::fs::try_mft_scan_streaming(
-    &root,
-    50_000,
-    |batch| flashdir::global_search::instance().append_mft_files(drive, &batch),
-) {
+                    } else if let Some(summary) = flashdir::fs::try_mft_scan_streaming_with_cancel(
+                        &root,
+                        build_cancel_id,
+                        BUILD_BATCH,
+                        |batch| {
+                            flashdir::global_search::instance().append_mft_files(drive, &batch);
+                            // 每批都上报：大盘（几十万~几百万条）时界面上才能看到进度在走，
+                            // 而不是几十秒一动不动（旧实现只在整盘完成后上报一次）。
+                            progress_for_batch(drive);
+                        },
+                    ) {
     (drive, Some(summary.file_count + summary.dir_count - 1 /* 去掉未被写入的根目录 */))
                     } else {
                         (drive, None)
@@ -1081,12 +1221,15 @@ pub async fn global_search(
             (vec![], 0usize, None, None)
         };
         let truncated = total > offset + results.len();
+        // 计数封顶时 total 只是下限（见 TOTAL_COUNT_CAP），交给界面显示 "N+"
+        let total_capped = total >= flashdir::global_search::TOTAL_COUNT_CAP;
         GlobalSearchResponse {
             ready,
             state,
             results,
             total,
             truncated,
+            total_capped,
             index_size,
             sample_names,
         }
@@ -1103,6 +1246,7 @@ pub async fn global_search(
         results: Vec::new(),
         total: 0,
         truncated: false,
+        total_capped: false,
         index_size: None,
         sample_names: None,
     })
@@ -1209,4 +1353,3 @@ pub async fn global_search_refresh(app: tauri::AppHandle) -> Result<(), String> 
     );
     Ok(())
 }
-

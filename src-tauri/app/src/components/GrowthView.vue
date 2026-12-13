@@ -131,8 +131,8 @@ function scopeRows(list) {
 const rankSource = computed(() => (listDir.value === 'grown' ? diff.value?.grown : diff.value?.shrunk) || [])
 const rankRows = computed(() => scopeRows(rankSource.value))
 const rankMax = computed(() => rankRows.value.reduce((m, d) => Math.max(m, Math.abs(d.delta || 0)), 0) || 1)
-const addedRows = computed(() => scopeRows(diff.value?.added))
-const removedRows = computed(() => scopeRows(diff.value?.removed))
+const addedRows = computed(() => applyLevelMode(scopeRows(diff.value?.added)))
+const removedRows = computed(() => applyLevelMode(scopeRows(diff.value?.removed)))
 const grownTotal = computed(() => (diff.value?.grown || []).length)
 const shrunkTotal = computed(() => (diff.value?.shrunk || []).length)
 /** KPI 的"新增 / 消失"是全量口径：下钻只改变榜单视图，不该让总量跟着变成 0 */
@@ -418,8 +418,63 @@ async function openPath(p) {
 }
 
 /* ── 视图层派生值（不改逻辑）：两段榜同屏显示 + 趋势线 ─────────────── */
-const grownRows = computed(() => scopeRows(diff.value?.grown))
-const shrunkRows = computed(() => scopeRows(diff.value?.shrunk))
+/** 层级模式：top = 只留最上层（父目录已上榜时不再重复列子目录）；all = 原样全显示 */
+const levelMode = ref('top')
+
+/**
+ * 层级收敛：把「A 是最大、B 是 A 的子目录排第二」这类重复表示去掉。
+ *
+ * 规则：按层级从浅到深遍历，只要某行的**祖先**已经保留，就丢弃这一行。
+ * 这样榜单里任意两行的路径不再存在包含关系，一个目录的涨跌只出现一次。
+ * 注意它只影响展示，不改变后端返回的数据与总数统计。
+ */
+function collapseToTopLevel(rows) {
+  const kept = []
+  const byDepth = rows
+    .slice()
+    .sort((a, b) => a.rel.split('/').length - b.rel.split('/').length || Math.abs(b.delta || 0) - Math.abs(a.delta || 0))
+  for (const r of byDepth) {
+    const lp = r.rel.toLowerCase()
+    if (kept.some((k) => lp.startsWith(k.rel.toLowerCase() + '/'))) continue
+    kept.push(r)
+  }
+  // 恢复「按变化量降序」的展示顺序
+  return kept.sort((a, b) => Math.abs(b.delta || 0) - Math.abs(a.delta || 0))
+}
+
+/** 按当前层级模式收敛一组榜单 */
+function applyLevelMode(rows) {
+  return levelMode.value === 'top' ? collapseToTopLevel(rows) : rows
+}
+
+// 同名目录探测：同一份榜单里出现多个同名末段时，行下方补一行完整相对路径
+const dupNames = computed(() => {
+  const counts = new Map()
+  for (const d of grownRows.value.concat(shrunkRows.value)) {
+    const n = (d.tail || '').toLowerCase()
+    counts.set(n, (counts.get(n) || 0) + 1)
+  }
+  const dup = new Set()
+  for (const [n, c] of counts) if (c > 1) dup.add(n)
+  return dup
+})
+function needPath(d) {
+  return dupNames.value.has((d.tail || '').toLowerCase())
+}
+
+/**
+ * 同名时显示的「详细地址」：取父目录的绝对路径。
+ *
+ * 为什么不是相对路径：同名目录（比如两个 node_modules）的相对路径末段完全相同，
+ * 只有父目录不同才能区分；而相对路径在顶层目录下往往就等于目录名本身，等于没写。
+ */
+function subPath(d) {
+  const full = d.p || d.rel || ''
+  const i = full.lastIndexOf('/')
+  return i > 0 ? full.slice(0, i) : full
+}
+const grownRows = computed(() => applyLevelMode(scopeRows(diff.value?.grown)))
+const shrunkRows = computed(() => applyLevelMode(scopeRows(diff.value?.shrunk)))
 const rankMaxAll = computed(
   () => grownRows.value.concat(shrunkRows.value).reduce((m, d) => Math.max(m, Math.abs(d.delta || 0)), 0) || 1
 )
@@ -441,6 +496,10 @@ function fmtDay(ts) {
         <div class="seg" role="group" aria-label="时间范围">
           <button v-for="d in RANGE_PRESETS" :key="d" :class="{ on: rangeMode === String(d) }" @click="rangeMode = String(d)">{{ d }} 天</button>
           <button :class="{ on: isCustom }" @click="rangeMode = 'custom'">自定义</button>
+        </div>
+        <div class="seg" title="层级收敛：父目录上榜后不再重复列它下面的子目录">
+          <button :class="{ on: levelMode === 'top' }" @click="levelMode = 'top'">仅顶层</button>
+          <button :class="{ on: levelMode === 'all' }" @click="levelMode = 'all'">全部层级</button>
         </div>
         <span v-if="isCustom" class="gv-custom">
           <input type="number" min="1" max="3650" v-model.number="customInput" title="1–3650 天" @keydown.enter.prevent="applyCustom" @blur="applyCustom" />
@@ -565,7 +624,10 @@ function fmtDay(ts) {
                 @click="drillInto(d)"
               >
                 <Icon name="folder" :size="14" />
-                <span class="rel" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                <span class="relwrap">
+                  <span class="rel" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                  <span v-if="needPath(d)" class="sub" :title="d.p">{{ subPath(d) }}</span>
+                </span>
                 <span class="dv"><i class="grown" :style="{ width: (Math.abs(d.delta) / rankMaxAll) * 50 + '%' }" /></span>
                 <span class="d up">{{ signedCompact(d.delta) }}</span>
                 <span class="sizes">{{ formatSize(d.fromSize) }} → {{ formatSize(d.toSize) }}</span>
@@ -583,7 +645,10 @@ function fmtDay(ts) {
                 @click="drillInto(d)"
               >
                 <Icon name="folder" :size="14" />
-                <span class="rel" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                <span class="relwrap">
+                  <span class="rel" :title="d.rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                  <span v-if="needPath(d)" class="sub" :title="d.p">{{ subPath(d) }}</span>
+                </span>
                 <span class="dv"><i class="shrunk" :style="{ width: (Math.abs(d.delta) / rankMaxAll) * 50 + '%' }" /></span>
                 <span class="d down">{{ signedCompact(d.delta) }}</span>
                 <span class="sizes">{{ formatSize(d.fromSize) }} → {{ formatSize(d.toSize) }}</span>
@@ -607,7 +672,10 @@ function fmtDay(ts) {
                 <div v-if="!addedRows.length" class="section-note">这段时间没有新出现的目录。</div>
                 <div v-for="d in addedRows" :key="'a' + d.p" class="side-row" :title="d.p" @click="drillInto(d)">
                   <span class="k up">+{{ formatSizeCompact(d.toSize || d.delta) }}</span>
-                  <span class="rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                  <span class="relwrap">
+                    <span class="rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                    <span v-if="needPath(d)" class="sub" :title="d.p">{{ subPath(d) }}</span>
+                  </span>
                 </div>
               </div>
             </div>
@@ -621,7 +689,10 @@ function fmtDay(ts) {
                 <div v-if="!removedRows.length" class="section-note">这段时间没有消失的目录。</div>
                 <div v-for="d in removedRows" :key="'r' + d.p" class="side-row" :title="d.p + '（已不存在）'" @click="drillInto(d)">
                   <span class="k down">−{{ formatSizeCompact(d.fromSize || d.delta) }}</span>
-                  <span class="rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                  <span class="relwrap">
+                    <span class="rel"><span class="head">{{ d.head }}</span><span class="tail">{{ d.tail }}</span></span>
+                    <span v-if="needPath(d)" class="sub" :title="d.p">{{ subPath(d) }}</span>
+                  </span>
                 </div>
               </div>
             </div>

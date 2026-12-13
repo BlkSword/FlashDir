@@ -37,6 +37,11 @@ export const DEFAULTS = {
   watch: {
     intervalSecs: 3,       // 目录监听轮询间隔 2–60
   },
+  /** 窗口与托盘：这两项的真相在后端（~/.flashdir/ui-prefs.json），这里是界面镜像 */
+  shell: {
+    closeAction: 'ask',    // ask | tray | quit —— 关闭主窗口时怎么处理
+    trayWatchIndicator: true, // 托盘用「监听中」图标与提示
+  },
 }
 
 /** 模式数组：只留非空字符串，去重、限长（旧设置里缺字段时给空数组） */
@@ -97,6 +102,10 @@ function normalize(raw) {
     },
     watch: {
       intervalSecs: clamp(g(r.watch, 'intervalSecs'), 2, 60, DEFAULTS.watch.intervalSecs),
+    },
+    shell: {
+      closeAction: pick(g(r.shell, 'closeAction'), ['ask', 'tray', 'quit'], DEFAULTS.shell.closeAction),
+      trayWatchIndicator: typeof g(r.shell, 'trayWatchIndicator') === 'boolean' ? g(r.shell, 'trayWatchIndicator') : DEFAULTS.shell.trayWatchIndicator,
     },
   }
 }

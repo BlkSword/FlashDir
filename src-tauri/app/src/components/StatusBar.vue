@@ -25,8 +25,12 @@ const props = defineProps({
   filter: { type: String, default: '' },
   selected: { type: Object, default: null },
   mcp: { type: Object, default: null },
+  /** 当前版本号（构建时注入，见 utils/updateCheck.js） */
+  version: { type: String, default: '' },
+  /** 更新状态：{ checked, latest, hasUpdate, loading, error } */
+  update: { type: Object, default: null },
 })
-const emit = defineEmits(['restart-admin', 'index-action', 'diagnostics', 'mcp-config'])
+const emit = defineEmits(['restart-admin', 'index-action', 'diagnostics', 'mcp-config', 'open-update'])
 
 const mftReady = computed(() => props.mftAvailable || (!props.hasScanned && props.isAdmin))
 const mftLabel = computed(() => {
@@ -99,6 +103,17 @@ const elapsed = computed(() => {
       <template v-else-if="mcp.calls"> · {{ mcp.calls }} 次</template>
     </span>
 
+    <!-- 有新版本：常驻一行，点击打开「关于」看详情与下载入口 -->
+    <span
+      v-if="update && update.hasUpdate"
+      class="st click"
+      :title="'有新版本 v' + update.latest + '（当前 v' + version + '），点击查看'"
+      @click="emit('open-update')"
+    >
+      <Icon name="up" :size="12" />
+      <b class="accent-text">v{{ update.latest }}</b> 可更新
+    </span>
+
     <span v-if="!isAdmin" class="st click" title="以管理员重启可获得 MFT 直读与 USN 增量" @click="emit('restart-admin')">
       <Icon name="shield" :size="12" />
       以管理员重启
@@ -114,5 +129,7 @@ const elapsed = computed(() => {
       <b>{{ totalItems.toLocaleString() }}</b> 项 · <b>{{ formatSize(totalSize) }}</b>
       <template v-if="dirCount"> · {{ fileCount.toLocaleString() }} 文件 / {{ dirCount.toLocaleString() }} 目录</template>
     </span>
+    <span class="st-div" />
+    <span class="st optional" :title="'FlashDir v' + version + '（点击检查更新）'">v{{ version }}</span>
   </footer>
 </template>

@@ -418,6 +418,23 @@ impl std::error::Error for UsnReadError {}
 /// 而不是全局 checkpoint 的 max_usn —— 只有这样，"该目录已校验到 U" 的
 /// 判断才是严谨的：如果缓存只是"某个更早时刻的快照"，从全局 checkpoint
 /// 之后读增量会漏掉两者之间的变更。
+/// USN 读取的 io 错误分类：有几个 Win32 错误码语义上就是「增量窗口已失效」，
+/// 之前它们被当成普通的 `Io`（可稍后重试），结果 sync_usn 的 Io 分支直接
+/// `return Ok(())` —— 既不标记 stale 也不重播种，索引就此永久停在某个时刻：
+/// 用户看到的是「明明存在的文件搜不到」，而界面上没有任何可见信号。
+///
+/// 涉及的错误码（Win32）：
+/// * 1181 ERROR_JOURNAL_ENTRY_DELETED —— 起点那条日志项已被回收
+/// * 1180 ERROR_JOURNAL_NOT_ACTIVE —— 日志在这期间被停用
+/// * 1179 ERROR_JOURNAL_DELETE_IN_PROGRESS —— 日志正在被删除
+/// * 1178 ERROR_JOURNAL_OVERFLOW —— 读的过程中发生溢出
+fn map_read_io(e: io::Error) -> UsnReadError {
+    const WINDOW_CODES: [i32; 4] = [1181, 1180, 1179, 1178];
+    match e.raw_os_error() {
+        Some(code) if WINDOW_CODES.contains(&code) => UsnReadError::WindowExpired,
+        _ => UsnReadError::Io(e),
+    }
+}
 pub fn read_incremental_changes(
     drive_letter: char,
     checkpoint: &UsnCheckpoint,
@@ -456,7 +473,7 @@ pub fn read_incremental_changes(
     loop {
         let (mut records, resume) = journal
             .read_changes_since(start, current.usn_journal_id, batch_records)
-            .map_err(UsnReadError::Io)?;
+            .map_err(map_read_io)?;
 
         if resume <= start {
             // 没有进展：已到 Journal 末尾
@@ -513,5 +530,33 @@ fn get_volume_serial(drive_letter: char) -> Option<u64> {
         }
 
         Some(serial as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 回归：这些 Win32 错误码语义上是「增量窗口失效」，必须归类为 WindowExpired。
+    ///
+    /// 历史 bug：1181 被当成普通 Io，sync_usn 的 Io 分支直接 return Ok(())，
+    /// 既不标记 stale 也不重新播种 —— 索引永久停在旧快照，新建文件怎么都搜不到，
+    /// 而界面上只有一行不起眼的日志。
+    #[test]
+    fn window_error_codes_are_classified_as_expired() {
+        for code in [1181, 1180, 1179, 1178] {
+            let err = map_read_io(io::Error::from_raw_os_error(code));
+            assert!(
+                matches!(err, UsnReadError::WindowExpired),
+                "os error {code} 应归类为 WindowExpired，实际 {err:?}"
+            );
+        }
+    }
+
+    /// 普通 I/O 错误仍保留 Io（稍后重试），不能被误判成窗口失效去触发全量重建
+    #[test]
+    fn ordinary_io_errors_stay_retryable() {
+        let err = map_read_io(io::Error::from_raw_os_error(5));
+        assert!(matches!(err, UsnReadError::Io(_)), "EACCES 应保持 Io");
     }
 }

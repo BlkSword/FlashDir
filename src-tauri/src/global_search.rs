@@ -97,6 +97,10 @@ pub struct ReadyData {
     pub usn_last_sync: i64,
     /// 增量窗口失效、建议重建索引的盘
     pub usn_stale_drives: Vec<String>,
+    /// 索引构建完成时间（Unix 秒，0 = 未知）
+    pub built_at: i64,
+    /// 索引年龄（秒）：越大越可能不含新建文件，界面据此提示重建
+    pub index_age_secs: i64,
 }
 
 /// 索引状态（前端据 kind 判断）
@@ -123,6 +127,15 @@ struct IndexMeta {
     path_repair_done: bool,
     /// USN 增量同步状态（检查点 / 需要重建的盘 / 最近同步时间）
     usn: UsnSyncState,
+    /// 最近一次**全量构建完成**的时间（Unix 秒，0 = 未知/旧版本数据）
+    ///
+    /// 存在的理由：USN 增量窗口失效后，索引会停在构建那一刻，
+    /// 而界面此前只有一个「可能不完整」的提示、看不出它到底多旧。
+    built_at: i64,
+    /// 最近一次**自动重建**的时间（Unix 秒，0 = 从未自动重建过）
+    ///
+    /// 用于限流：增量失效时不能每 5 分钟重建一次索引。
+    last_auto_rebuild_at: i64,
 }
 
 pub struct GlobalIndex {
@@ -162,6 +175,13 @@ pub struct GlobalIndex {
 /// （首屏永远只取本页所需）。5 万条约 6MB，足以让常见查询（几千到几万命中）的
 /// 后续翻页全部免扫描。
 const QUERY_CACHE_CAP: usize = 50_000;
+
+/// 命中总数的统计上限：超过后停止累加，界面显示成「N+」。
+///
+/// 总数只用于文案（"共 N 项命中"），不参与排序与分页 —— 分页依据的是 top-K
+/// 结果本身与 offset。因此对超大命中集（`type:file` 之类命中上百万条）没有必要
+/// 精确到个位；把它封顶同时避免 `usize` 计数在大结果集上继续做无意义的工作。
+pub const TOTAL_COUNT_CAP: usize = 1_000_000;
 
 /// 触发"并行构建索引表"的最小批量。首次全量载入才会到这个量级；
 /// 小批量（测试、增量同步）保持原串行语义，避免 rayon 调度开销。
@@ -221,6 +241,8 @@ pub struct GlobalSearchResponse {
     pub total: usize,
     /// 是否还有更多结果（total > offset + results.len()）
     pub truncated: bool,
+    /// 命中总数是否被 `TOTAL_COUNT_CAP` 封顶（为 true 时界面显示 "N+"）
+    pub total_capped: bool,
     /// 诊断：搜索无结果时返回索引实际条目数
     #[serde(skip_serializing_if = "Option::is_none")]
     pub index_size: Option<usize>,
@@ -342,8 +364,20 @@ impl GlobalIndex {
         *self.meta.write() = meta;
 
         let started = std::time::Instant::now();
+        // 冷启动读 300~400MB 库可能要十几秒：每载入一块就推进一次状态里的计数，
+        // 界面（1s 轮询 global_search_status）才能显示「已载入 N 条」而不是一直停在 0。
+        let mut loaded_so_far = 0usize;
+        let mut last_report = 0usize;
         let loaded = cache.for_each_global_index_chunk(chunk_items, |chunk| {
+            loaded_so_far += chunk.len();
             self.append_loaded_chunk(chunk);
+            if loaded_so_far - last_report >= 50_000 {
+                last_report = loaded_so_far;
+                *self.state.write() = IndexState::Loading {
+                    drive: String::new(),
+                    scanned: loaded_so_far,
+                };
+            }
             Ok(())
         });
         match loaded {
@@ -411,6 +445,12 @@ impl GlobalIndex {
             partial: !meta.full_build,
             usn_last_sync: meta.usn.last_sync_at,
             usn_stale_drives: meta.usn.stale_drives.clone(),
+            built_at: meta.built_at,
+            index_age_secs: if meta.built_at > 0 {
+                (chrono::Utc::now().timestamp() - meta.built_at).max(0)
+            } else {
+                0
+            },
         });
     }
 
@@ -877,6 +917,45 @@ impl GlobalIndex {
         };
     }
 
+    /// 增量窗口失效后，判断是否该自动重建一次索引。
+    ///
+    /// 规则（都返回 true 才会重建）：
+    /// 1. 当前处于 Ready 且没有构建在跑；
+    /// 2. 存在 stale 盘（USN 增量已经追不平，索引会永久停在某个时刻）；
+    /// 3. 距上次自动重建超过 `AUTO_REBUILD_MIN_SECS`，且索引本身不是刚建好的。
+    ///
+    /// 为什么要有这条：增量失效时旧实现只在界面提示「建议重建」，用户不点就一直是旧索引 ——
+    /// 表现就是「明明有的文件搜不到」。自动重建把这种静默失效变成自愈。
+    pub fn should_auto_rebuild(&self) -> bool {
+        const AUTO_REBUILD_MIN_SECS: i64 = 6 * 60 * 60;
+        // 索引太新（10 分钟内）不重建：避免刚建完又因为残留标记立刻重建
+        const MIN_INDEX_AGE_SECS: i64 = 10 * 60;
+        if !matches!(self.state(), IndexState::Ready(_)) || self.is_building() {
+            return false;
+        }
+        let meta = self.meta.read();
+        if meta.usn.stale_drives.is_empty() {
+            return false;
+        }
+        let now = chrono::Utc::now().timestamp();
+        if meta.built_at > 0 && now - meta.built_at < MIN_INDEX_AGE_SECS {
+            return false;
+        }
+        if meta.last_auto_rebuild_at > 0 && now - meta.last_auto_rebuild_at < AUTO_REBUILD_MIN_SECS {
+            return false;
+        }
+        true
+    }
+
+    /// 记录一次自动重建的开始时间（限流用，落盘）
+    pub fn mark_auto_rebuild(&self) {
+        {
+            let mut meta = self.meta.write();
+            meta.last_auto_rebuild_at = chrono::Utc::now().timestamp();
+        }
+        self.persist_meta();
+    }
+
     /// 逐盘追加 scan_directory 结果（回退路径，已含完整字段）
     pub fn append_scan(&self, drive: char, items: &[crate::scan::Item]) {
         let batch: Vec<IndexEntry> = items
@@ -909,6 +988,8 @@ impl GlobalIndex {
             meta.all_drives = ok_drives.iter().map(|c| c.to_string()).collect();
             meta.failed_drives = failed_drives.iter().map(|c| c.to_string()).collect();
             meta.full_build = true;
+            // 构建完成即刷新时间戳；增量失效后的「索引有多旧」全靠它
+            meta.built_at = chrono::Utc::now().timestamp();
         }
         self.persist_meta();
         self.update_ready_state();
@@ -1261,6 +1342,28 @@ impl GlobalIndex {
 pub struct SearchFilter {
     pub kind: SearchFilterKind,
     pub negate: bool,
+    /// 预编译：needle 是否含真正的大小写字符（CJK/数字/标点不算）。
+    ///
+    /// 路径类条件（dir: / 粘贴路径）要对**每个条目**做一次大小写不敏感包含匹配，
+    /// 而旧实现每次都重新问一遍"这个 needle 有没有大小写"——needle 是常量，
+    /// 310 万条索引上这就是 310 万次白算。构造时算一次即可。
+    needle_cased: bool,
+}
+
+impl SearchFilter {
+    /// 唯一推荐构造入口：顺带把 needle 的大小写特征算出来
+    pub fn new(kind: SearchFilterKind, negate: bool) -> Self {
+        let needle_cased = match &kind {
+            SearchFilterKind::Text(t)
+            | SearchFilterKind::PathText(t)
+            | SearchFilterKind::Name(t)
+            | SearchFilterKind::Prefix(t)
+            | SearchFilterKind::Suffix(t)
+            | SearchFilterKind::Dir(t) => has_cased_char(t),
+            _ => false,
+        };
+        Self { kind, negate, needle_cased }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1498,7 +1601,7 @@ pub fn parse_search_filter(input: &str) -> Vec<SearchFilter> {
             };
             if let Some(kind) = kind {
                 negate_next = false;
-                filters.push(SearchFilter { kind, negate });
+                filters.push(SearchFilter::new(kind, negate));
                 continue;
             }
         }
@@ -1509,14 +1612,11 @@ pub fn parse_search_filter(input: &str) -> Vec<SearchFilter> {
         // 含路径分隔符的查询按路径匹配：Windows 文件名不允许出现 `/` 或 `\\`，
         // 这类输入只可能是路径（把完整路径或路径片段粘进搜索框是很常见的用法）。
         if let Some(kind) = path_query_kind(&value) {
-            filters.push(SearchFilter { kind, negate });
+            filters.push(SearchFilter::new(kind, negate));
         } else if let Some(kind) = parse_wildcard_filter(&value) {
-            filters.push(SearchFilter { kind, negate });
+            filters.push(SearchFilter::new(kind, negate));
         } else if negate {
-            filters.push(SearchFilter {
-                kind: SearchFilterKind::Text(value),
-                negate: true,
-            });
+            filters.push(SearchFilter::new(SearchFilterKind::Text(value), true));
         } else {
             text_parts.push(value);
         }
@@ -1531,15 +1631,44 @@ pub fn parse_search_filter(input: &str) -> Vec<SearchFilter> {
         // 仍然插到最前面，保持"最便宜、命中率最高的文本条件先求值"的顺序。
         let text_filters: Vec<SearchFilter> = text_parts
             .into_iter()
-            .map(|part| SearchFilter {
-                kind: SearchFilterKind::Text(part),
-                negate: false,
-            })
+            .map(|part| SearchFilter::new(SearchFilterKind::Text(part), false))
             .collect();
         filters.splice(0..0, text_filters);
     }
 
+    sort_filters_by_cost(&mut filters);
     filters
+}
+
+/// 条件求值成本分级：小的先算。
+///
+/// AND 语义可交换，所以调整顺序不影响结果，只影响短路发生在哪一步。排序依据是
+/// **单条目求值成本**而不是命中率 —— 成本低的先算在期望上是弱优的：
+///   * O(1) 谓词（type / size / mtime）即使全放行也只多一次整数比较，代价可忽略；
+///   * 反过来，先算一次全路径扫描再算体积，贵的那次就白做了。
+/// 同一档内保持用户书写顺序（稳定排序），便于解释与排查。
+fn filter_cost_rank(kind: &SearchFilterKind) -> u8 {
+    match kind {
+        // O(1)：整数比较
+        SearchFilterKind::Type { .. }
+        | SearchFilterKind::Size { .. }
+        | SearchFilterKind::Mtime { .. } => 0,
+        // 只看文件名末段
+        SearchFilterKind::Ext(_) => 1,
+        // 文件名级匹配（比整条路径短得多）
+        SearchFilterKind::Prefix(_)
+        | SearchFilterKind::Suffix(_)
+        | SearchFilterKind::Name(_)
+        | SearchFilterKind::Text(_) => 2,
+        // 整条路径扫描
+        SearchFilterKind::Dir(_) | SearchFilterKind::PathText(_) => 3,
+        // 通配要额外分配一份小写路径
+        SearchFilterKind::PathGlob(_) => 4,
+    }
+}
+
+fn sort_filters_by_cost(filters: &mut [SearchFilter]) {
+    filters.sort_by_key(|f| filter_cost_rank(&f.kind));
 }
 
 /// 在给定"现在"下求值全部条件。
@@ -1551,7 +1680,7 @@ fn apply_filters_at(entry: &IndexEntry, filters: &[SearchFilter], now: i64) -> b
         let matched = match &f.kind {
             SearchFilterKind::Text(t) => entry.name_lower.contains(t),
             SearchFilterKind::PathText(p) => {
-                contains_ignore_case_known_ascii(&entry.path, p, entry.path_ascii)
+                contains_ignore_case_known_ascii_pre(&entry.path, p, entry.path_ascii, f.needle_cased)
             }
             SearchFilterKind::Name(n) => entry.name_lower.contains(n),
             SearchFilterKind::Prefix(p) => entry.name_lower.starts_with(p),
@@ -1567,7 +1696,7 @@ fn apply_filters_at(entry: &IndexEntry, filters: &[SearchFilter], now: i64) -> b
             }
             // 用无分配的 ASCII 快速路径，避免每条目一次 String 分配
             SearchFilterKind::Dir(d) => {
-                contains_ignore_case_known_ascii(&entry.path, d, entry.path_ascii)
+                contains_ignore_case_known_ascii_pre(&entry.path, d, entry.path_ascii, f.needle_cased)
             }
             SearchFilterKind::PathGlob(p) => path_glob_matches(&entry.path, p),
             SearchFilterKind::Type { is_dir } => entry.is_dir == *is_dir,
@@ -1640,14 +1769,15 @@ pub fn item_matches_filters_at(
     for f in filters {
         let matched = match &f.kind {
             SearchFilterKind::Text(t) => {
-                contains_ignore_case(name, t) || contains_ignore_case(path, t)
+                contains_ignore_case_pre(name, t, f.needle_cased)
+                    || contains_ignore_case_pre(path, t, f.needle_cased)
             }
-            SearchFilterKind::PathText(p) => contains_ignore_case(path, p),
-            SearchFilterKind::Name(n) => contains_ignore_case(name, n),
+            SearchFilterKind::PathText(p) => contains_ignore_case_pre(path, p, f.needle_cased),
+            SearchFilterKind::Name(n) => contains_ignore_case_pre(name, n, f.needle_cased),
             SearchFilterKind::Prefix(p) => starts_with_ignore_case_ci(name, p),
             SearchFilterKind::Suffix(sfx) => ends_with_ignore_case_ci(name, sfx),
             SearchFilterKind::Ext(e) => !is_dir && extension_matches(name, e),
-            SearchFilterKind::Dir(d) => contains_ignore_case(path, d),
+            SearchFilterKind::Dir(d) => contains_ignore_case_pre(path, d, f.needle_cased),
             SearchFilterKind::PathGlob(p) => path_glob_matches(path, p),
             SearchFilterKind::Type { is_dir: want_dir } => is_dir == *want_dir,
             SearchFilterKind::Size { op, bytes } => compare_op(size, *op, *bytes),
@@ -1678,13 +1808,21 @@ fn has_cased_char(s: &str) -> bool {
 /// 3. 窗口未命中且 haystack 也不含大小写字符 → 折叠是恒等，结论已完整，无需再分配；
 /// 4. 仅当两侧都涉及真正的大小写字符（如西里尔/希腊文）时才回退到小写副本比较。
 fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    contains_ignore_case_pre(haystack, needle_lower, has_cased_char(needle_lower))
+}
+
+/// 与 `contains_ignore_case` 完全等价，但 needle 的大小写特征由调用方给出（常量，可预编译）。
+///
+/// 本地目录过滤（`item_matches_filters_at`）对同一批条件要判定整个目录的条目，
+/// needle 特征在整次过滤里不变，没必要逐条重算。
+fn contains_ignore_case_pre(haystack: &str, needle_lower: &str, needle_cased: bool) -> bool {
     if needle_lower.is_empty() {
         return true;
     }
     if haystack.len() < needle_lower.len() {
         return false;
     }
-    if !has_cased_char(needle_lower) {
+    if !needle_cased {
         return haystack.contains(needle_lower);
     }
 
@@ -1722,6 +1860,7 @@ fn contains_ignore_case(haystack: &str, needle_lower: &str) -> bool {
 /// 语义等价性：`haystack_is_ascii == true` 时，字节窗口比较已覆盖全部 ASCII 折叠，
 /// 未命中就是最终结论 —— 与原实现 `if haystack.is_ascii() { return false; }` 是同一条分支，
 /// 只是判定结果改成构造期缓存。`haystack_is_ascii == false` 时原样回退完整实现。
+#[cfg(test)]
 fn contains_ignore_case_known_ascii(
     haystack: &str,
     needle_lower: &str,
@@ -1747,6 +1886,35 @@ fn contains_ignore_case_known_ascii(
         .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()))
 }
 
+/// 与 `contains_ignore_case_known_ascii` 相同，但 needle 的大小写特征由调用方预编译给出。
+///
+/// 为什么值得单开一个入口：这条路径对**每个条目**求值一次，而 `has_cased_char(needle)`
+/// 的结果在整个查询里是常量。310 万条索引上旧写法每次查询白算 310 万次。
+fn contains_ignore_case_known_ascii_pre(
+    haystack: &str,
+    needle_lower: &str,
+    haystack_is_ascii: bool,
+    needle_cased: bool,
+) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if haystack.len() < needle_lower.len() {
+        return false;
+    }
+    // needle 不含大小写字符（CJK/数字/标点）时折叠是恒等变换，字节包含即最终结论
+    if !needle_cased {
+        return haystack.contains(needle_lower);
+    }
+    if haystack_is_ascii {
+        return haystack
+            .as_bytes()
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()));
+    }
+    // 非 ASCII haystack：仍要覆盖 Unicode 折叠（西里尔 / İ 等），回退完整实现
+    contains_ignore_case(haystack, needle_lower)
+}
 fn starts_with_ignore_case_ci(haystack: &str, prefix_lower: &str) -> bool {
     if haystack
         .get(..prefix_lower.len())
@@ -1865,7 +2033,10 @@ impl<'a> TopK<'a> {
     }
 
     fn push(&mut self, entry: &'a IndexEntry, score: i64) {
-        self.count += 1;
+        // 计数封顶：到顶后不再累加（结果集本身不受影响，见 TOTAL_COUNT_CAP 说明）
+        if self.count < TOTAL_COUNT_CAP {
+            self.count += 1;
+        }
         let candidate = Candidate { entry, score };
         if self.heap.len() < self.limit {
             self.heap.push(candidate);
@@ -1878,7 +2049,7 @@ impl<'a> TopK<'a> {
     }
 
     fn merge(mut self, other: Self) -> Self {
-        self.count += other.count;
+        self.count = (self.count + other.count).min(TOTAL_COUNT_CAP);
         for candidate in other.heap {
             if self.heap.len() < self.limit {
                 self.heap.push(candidate);
@@ -2707,7 +2878,13 @@ impl GlobalIndex {
                         return Err(());
                     }
                     Err(crate::fs::UsnReadError::Io(e)) => {
-                        if e.kind() == std::io::ErrorKind::InvalidData {
+                        // 窗口失效类的错误在 usn_journal 里已归一成 WindowExpired；
+                        // 这里额外兜一层：只要错误码落在 USN 窗口失效范围，就按 stale 处理，
+                        // 否则又会回到「索引静默停在旧快照」的老路上。
+                        const WINDOW_CODES: [i32; 4] = [1181, 1180, 1179, 1178];
+                        let window_invalid = e.kind() == std::io::ErrorKind::InvalidData
+                            || e.raw_os_error().is_some_and(|c| WINDOW_CODES.contains(&c));
+                        if window_invalid {
                             self.flush_pending_dir_renames(drive, &mut pending_dir_renames, sink, report);
                             return Err(());
                         }
@@ -3363,15 +3540,191 @@ mod tests {
 
     use super::*;
 
+
+    /// 基准（默认 ignored）：量化本轮三处检索优化的收益。
+    ///
+    /// 运行：cargo test --release --lib -- --ignored bench_search_optimizations --nocapture
+    ///
+    /// 自带"改前/改后"对照：同一批数据上，
+    ///   1) 本地过滤：串行 for 循环 vs rayon 并行；
+    ///   2) 条件顺序：按成本重排 vs 原始（逆序）顺序；
+    ///   3) 整体检索：几个典型查询的端到端耗时。
+    /// 回归：自动重建只在「USN 增量已失效 + 索引偏旧 + 不在冷却期」时触发。
+    ///
+    /// 判定过松会导致每 5 分钟重建一次全盘索引；过严则又回到
+    /// 「索引静默陈旧、用户搜不到文件」的老问题。
+    #[test]
+    fn auto_rebuild_requires_stale_drive_and_cooldown() {
+        let idx = GlobalIndex::new();
+        idx.update_ready_state();
+        assert!(!idx.should_auto_rebuild(), "没有 stale 盘时不应重建");
+
+        {
+            let mut meta = idx.meta.write();
+            meta.usn.stale_drives.push("C".to_string());
+            meta.built_at = 0; // 旧版本数据没有构建时间，按「很久以前」处理
+            meta.last_auto_rebuild_at = 0;
+        }
+        assert!(idx.should_auto_rebuild(), "stale + 索引偏旧 应触发自动重建");
+
+        // 刚自动重建过：冷却期内不得再触发
+        idx.meta.write().last_auto_rebuild_at = chrono::Utc::now().timestamp();
+        assert!(!idx.should_auto_rebuild(), "冷却期内不应重复重建");
+
+        // 冷却期过去但索引是刚建好的：也不重建
+        {
+            let mut meta = idx.meta.write();
+            meta.last_auto_rebuild_at = 0;
+            meta.built_at = chrono::Utc::now().timestamp();
+        }
+        assert!(!idx.should_auto_rebuild(), "刚构建完的索引不应立刻重建");
+    }
+    #[test]
+    #[ignore]
+    fn bench_search_optimizations() {
+        use rayon::prelude::*;
+        use std::time::Instant;
+
+        // ── 造 100 万条贴近真实的索引 ────────────────────────────────
+        const N: usize = 1_000_000;
+        let projects = ["nebula", "orion", "atlas", "vector", "quantum", "harbor"];
+        let dirs = ["src", "docs", "assets", "node_modules", "target", "test", "vendor"];
+        let names = ["report", "index", "main", "config", "readme", "data", "cache", "log"];
+        let exts = ["rs", "ts", "pdf", "zip", "png", "json", "tmp", "dll"];
+        let mut entries: Vec<IndexEntry> = Vec::with_capacity(N);
+        for i in 0..N {
+            let proj = projects[i % projects.len()];
+            let dir = dirs[(i / 7) % dirs.len()];
+            let name = names[(i / 11) % names.len()];
+            let ext = exts[(i / 13) % exts.len()];
+            let path = format!(
+                "C:/Users/dev/projects/{proj}/{dir}/sub{}/{name}_{}.{ext}",
+                i % 97,
+                i % 1000
+            );
+            entries.push(IndexEntry::new(
+                path.clone(),
+                name_from_path(&path).to_lowercase().into(),
+                (i as i64 % 50_000) * 1024,
+                i % 20 == 0,
+                1_700_000_000 + (i as i64 % 2_000_000),
+            ));
+        }
+        let now = chrono::Utc::now().timestamp();
+
+        // ── 1) 本地过滤：串行 vs 并行 ───────────────────────────────
+        let f_local = parse_search_filter("report");
+        let serial = Instant::now();
+        let mut hit = 0usize;
+        for e in &entries {
+            if apply_filters_at(e, &f_local, now) {
+                hit += 1;
+            }
+        }
+        let serial_ms = serial.elapsed().as_secs_f64() * 1000.0;
+
+        let par = Instant::now();
+        let hit_par = entries
+            .par_iter()
+            .filter(|e| apply_filters_at(e, &f_local, now))
+            .count();
+        let par_ms = par.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(hit, hit_par, "串行/并行结果必须一致");
+        println!(
+            "[local-filter] {N} 条 · 串行 {serial_ms:.1} ms / 并行 {par_ms:.1} ms · 命中 {hit} · 加速 {:.1}x",
+            serial_ms / par_ms.max(0.001)
+        );
+
+        // ── 2) 条件顺序：成本序 vs 逆序（模拟旧行为）───────────────
+        // 只测"过滤判定"这一段，绕开 top-K，把顺序影响隔离出来。
+        for q in ["report ext:zip size:>1GB", "dir:node_modules report size:>1GB ext:rs"] {
+            let ordered = parse_search_filter(q);
+            let mut reversed = ordered.clone();
+            reversed.reverse();
+
+            let t1 = Instant::now();
+            let a = entries.par_iter().filter(|e| apply_filters_at(e, &ordered, now)).count();
+            let ordered_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+            let t2 = Instant::now();
+            let b = entries.par_iter().filter(|e| apply_filters_at(e, &reversed, now)).count();
+            let reversed_ms = t2.elapsed().as_secs_f64() * 1000.0;
+
+            assert_eq!(a, b, "顺序不得改变命中集合（{q}）");
+            println!(
+                "[filter-order] {q:?} · 成本序 {ordered_ms:.1} ms / 逆序 {reversed_ms:.1} ms · 命中 {a} · 加速 {:.1}x",
+                reversed_ms / ordered_ms.max(0.001)
+            );
+        }
+
+        // ── 3) 端到端检索（含 top-K 与解析）─────────────────────────
+        let idx = GlobalIndex::new();
+        idx.upsert_batch(entries.clone());
+        for (q, limit) in [("report", 60usize), ("report", 1000), ("dir:node_modules", 60), ("size:>1GB ext:zip", 60)] {
+            let t = Instant::now();
+            let (rows, total) = idx.search_with_filter_paged(q, limit, 0);
+            println!(
+                "[search] {q:?} K={limit} · {:.2} ms · 返回 {} 条 · total {}{}",
+                t.elapsed().as_secs_f64() * 1000.0,
+                rows.len(),
+                total,
+                if total >= TOTAL_COUNT_CAP { "+" } else { "" }
+            );
+        }
+    }
+
     #[test]
     fn test_parse_search_filter_text_and_ext() {
         let filters = parse_search_filter("report ext:pdf");
         assert_eq!(filters.len(), 2);
-        assert!(matches!(&filters[0].kind, SearchFilterKind::Text(t) if t == "report"));
-        assert!(matches!(&filters[1].kind, SearchFilterKind::Ext(e) if e == "pdf"));
-        assert!(!filters[0].negate);
+        // 顺序由「求值成本」决定（ext 比全文 Text 便宜，排在前面），
+        // 条件集合与否定语义不受影响 —— 见 test_filter_order_is_cost_based
+        assert!(filters.iter().any(|f| matches!(&f.kind, SearchFilterKind::Text(t) if t == "report")));
+        assert!(filters.iter().any(|f| matches!(&f.kind, SearchFilterKind::Ext(e) if e == "pdf")));
+        assert!(filters.iter().all(|f| !f.negate));
     }
 
+    /// 解析结果按「单条目求值成本」升序：O(1) 谓词 → 文件名级 → 整条路径 → 通配。
+    /// 这条契约只管顺序，不改变语义；它存在的意义是防止以后有人把昂贵的路径扫描
+    /// 排回到 O(1) 谓词前面（那样等于让每次查询先付一次全路径匹配）。
+    #[test]
+    fn test_filter_order_is_cost_based() {
+        let f = parse_search_filter("dir:node_modules report size:>1GB ext:zip");
+        let ranks: Vec<u8> = f.iter().map(|x| filter_cost_rank(&x.kind)).collect();
+        let mut sorted = ranks.clone();
+        sorted.sort_unstable();
+        assert_eq!(ranks, sorted, "条件必须按求值成本升序排列，实际 {ranks:?}");
+        // size 是 O(1)，必须排在最前面；dir 是整条路径扫描，必须排在文件名级条件之后
+        assert!(matches!(&f[0].kind, SearchFilterKind::Size { .. }));
+        let dir_pos = f.iter().position(|x| matches!(&x.kind, SearchFilterKind::Dir(_))).unwrap();
+        let ext_pos = f.iter().position(|x| matches!(&x.kind, SearchFilterKind::Ext(_))).unwrap();
+        assert!(ext_pos < dir_pos);
+    }
+
+    /// 重排不得改变匹配结果：同一组条件，打乱顺序后对同一批条目必须给出相同判定。
+    #[test]
+    fn test_filter_order_does_not_change_matching() {
+        let a = parse_search_filter("report ext:zip size:>1GB dir:Users");
+        let mut b = a.clone();
+        b.reverse();
+        let now = chrono::Utc::now().timestamp();
+        let samples = [
+            ("report.zip", "C:/Users/me/report.zip", 2i64 * 1024 * 1024 * 1024, false),
+            ("report.txt", "C:/Users/me/report.txt", 2 * 1024 * 1024 * 1024, false),
+            ("data.zip", "C:/Users/me/data.zip", 2 * 1024 * 1024 * 1024, false),
+            ("report.zip", "C:/Temp/report.zip", 2 * 1024 * 1024 * 1024, false),
+            ("report.zip", "C:/Users/me/report.zip", 1024, false),
+        ];
+        for (name, path, size, is_dir) in samples {
+            let lower = name.to_lowercase();
+            let entry = IndexEntry::new(path.to_string(), lower.into(), size, is_dir, 0);
+            assert_eq!(
+                apply_filters_at(&entry, &a, now),
+                apply_filters_at(&entry, &b, now),
+                "条件顺序变化后判定不一致: {path}"
+            );
+        }
+    }
     #[test]
     fn test_parse_search_filter_wildcard() {
         let filters = parse_search_filter("*.pdf");
@@ -3408,10 +3761,8 @@ mod tests {
     fn test_parse_search_filter_mtime_and_dir() {
         let filters = parse_search_filter("dir:\"Program Files\" mtime:>7d");
         assert_eq!(filters.len(), 2);
-        assert!(matches!(&filters[0].kind, SearchFilterKind::Dir(d) if d == "program files"));
-        assert!(
-            matches!(&filters[1].kind, SearchFilterKind::Mtime { op, seconds } if matches!(op, FilterOp::Gt) && *seconds == 7 * 24 * 60 * 60)
-        );
+        assert!(filters.iter().any(|f| matches!(&f.kind, SearchFilterKind::Dir(d) if d == "program files")));
+        assert!(filters.iter().any(|f| matches!(&f.kind, SearchFilterKind::Mtime { op, seconds } if matches!(op, FilterOp::Gt) && *seconds == 7 * 24 * 60 * 60)));
     }
 
     #[test]
@@ -3459,21 +3810,12 @@ mod tests {
             0,
         );
         let filters = vec![
-            SearchFilter {
-                kind: SearchFilterKind::Text("report".to_string()),
-                negate: false,
-            },
-            SearchFilter {
-                kind: SearchFilterKind::Ext("pdf".to_string()),
-                negate: false,
-            },
+            SearchFilter::new(SearchFilterKind::Text("report".to_string()), false),
+            SearchFilter::new(SearchFilterKind::Ext("pdf".to_string()), false),
         ];
         assert!(apply_filters(&entry, &filters));
 
-        let neg = vec![SearchFilter {
-            kind: SearchFilterKind::Ext("zip".to_string()),
-            negate: true,
-        }];
+        let neg = vec![SearchFilter::new(SearchFilterKind::Ext("zip".to_string()), true)];
         assert!(apply_filters(&entry, &neg));
     }
 
@@ -3489,47 +3831,29 @@ mod tests {
 
         assert!(apply_filters(
             &entry,
-            &[SearchFilter {
-                kind: SearchFilterKind::Ext("pdf".to_string()),
-                negate: false,
-            }]
+            &[SearchFilter::new(SearchFilterKind::Ext("pdf".to_string()), false)]
         ));
         assert!(!apply_filters(
             &entry,
-            &[SearchFilter {
-                kind: SearchFilterKind::Ext("zip".to_string()),
-                negate: false,
-            }]
+            &[SearchFilter::new(SearchFilterKind::Ext("zip".to_string()), false)]
         ));
         assert!(apply_filters(
             &entry,
-            &[SearchFilter {
-                kind: SearchFilterKind::Prefix("report".to_string()),
-                negate: false,
-            }]
+            &[SearchFilter::new(SearchFilterKind::Prefix("report".to_string()), false)]
         ));
         assert!(apply_filters(
             &entry,
-            &[SearchFilter {
-                kind: SearchFilterKind::Suffix("2024.pdf".to_string()),
-                negate: false,
-            }]
+            &[SearchFilter::new(SearchFilterKind::Suffix("2024.pdf".to_string()), false)]
         ));
         assert!(!apply_filters(
             &entry,
-            &[SearchFilter {
-                kind: SearchFilterKind::Suffix("2023.pdf".to_string()),
-                negate: false,
-            }]
+            &[SearchFilter::new(SearchFilterKind::Suffix("2023.pdf".to_string()), false)]
         ));
 
         // NOT *.tmp 应排除该文件
         assert!(apply_filters(
             &entry,
-            &[SearchFilter {
-                kind: SearchFilterKind::Ext("tmp".to_string()),
-                negate: true,
-            }]
+            &[SearchFilter::new(SearchFilterKind::Ext("tmp".to_string()), true)]
         ));
     }
 
@@ -4242,6 +4566,7 @@ mod tests {
             results: Vec::new(),
             total: 42,
             truncated: false,
+            total_capped: false,
             index_size: Some(42),
             sample_names: Some(vec!["a.txt".to_string()]),
         };

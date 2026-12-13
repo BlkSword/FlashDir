@@ -46,6 +46,8 @@ use parking_lot::Mutex;
 
 mod commands;
 mod volumes;
+mod autostart;
+mod ui_prefs;
 
 use flashdir::scan;
 use flashdir::global_search;
@@ -54,6 +56,10 @@ use tauri::{Emitter, Manager};
 struct AppState {
     history: Mutex<VecDeque<scan::HistoryItem>>,
     tray: Mutex<Option<tauri::tray::TrayIcon>>,
+    /// 托盘菜单里的「监听状态」一行（禁用项，只当标签用；需要句柄才能改文案）
+    tray_status: Mutex<Option<tauri::menu::MenuItem<tauri::Wry>>>,
+    /// 最近一次上报的监听状态，托盘指示开关切换时用它立刻刷新
+    tray_watch: Mutex<(bool, Option<String>)>,
 }
 
 
@@ -102,6 +108,81 @@ fn reveal_in_explorer(path: &std::path::Path, select: bool) {
     }
 }
 
+/// 托盘图标：静态 / 监听中两种。监听中的图是 32px 底图右下角叠了强调色圆点，
+/// 放在任务栏上能一眼看出"现在有没有在盯目录"。
+const TRAY_ICON_IDLE: &[u8] = include_bytes!("../icons/tray-32.png");
+const TRAY_ICON_WATCHING: &[u8] = include_bytes!("../icons/tray-watching-32.png");
+
+/// 把「当前是否在监听」同步到托盘：图标、tooltip、菜单状态行三处一致。
+///
+/// path 只在监听时有意义；界面关掉「托盘显示监听状态」时统一回到静态样式。
+pub fn apply_tray_watch_state(app: &tauri::AppHandle, watching: bool, path: Option<&str>) {
+    let indicator_on = ui_prefs::get().tray_watch_indicator;
+    let show_watch = watching && indicator_on;
+    let tooltip = if show_watch {
+        match path {
+            Some(p) if !p.is_empty() => format!("FlashDir · 正在监听 {}", p),
+            _ => "FlashDir · 正在监听".to_string(),
+        }
+    } else {
+        "FlashDir · 磁盘可观测性".to_string()
+    };
+    let status_text = if show_watch {
+        match path {
+            Some(p) if !p.is_empty() => format!("● 正在监听 · {}", shorten_path(p)),
+            _ => "● 正在监听".to_string(),
+        }
+    } else {
+        "○ 未监听".to_string()
+    };
+    let bytes: &[u8] = if show_watch { TRAY_ICON_WATCHING } else { TRAY_ICON_IDLE };
+
+    // 先把句柄取出来（State 是临时借用，不能跨语句持有），再在锁外做 UI 更新
+    let (tray, status_item) = {
+        let state = app.state::<AppState>();
+        *state.tray_watch.lock() = (watching, path.map(|p| p.to_string()));
+        let tray = state.tray.lock().clone();
+        let item = state.tray_status.lock().clone();
+        (tray, item)
+    };
+    if let Some(tray) = tray.as_ref() {
+        if let Ok(img) = tauri::image::Image::from_bytes(bytes) {
+            let _ = tray.set_icon(Some(img));
+        }
+        let _ = tray.set_tooltip(Some(&tooltip));
+    }
+    if let Some(item) = status_item.as_ref() {
+        let _ = item.set_text(status_text);
+    }
+}
+
+/// Windows 路径分隔符（写成 char 常量，避免源码转义在不同编辑器/编码下被改坏）
+const SEP_BACKSLASH: char = 0x5C as char;
+
+/// 菜单里只放得下一行：路径中段省略，保留盘符与最后两级目录
+fn shorten_path(p: &str) -> String {
+    let norm = p.replace(SEP_BACKSLASH, "/");
+    let parts: Vec<&str> = norm.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 3 {
+        return parts.join("/");
+    }
+    format!("{}/…/{}/{}", parts[0], parts[parts.len() - 2], parts[parts.len() - 1])
+}
+/// 退出前显式销毁托盘图标。
+///
+/// 为什么必须显式做：`TrayIcon` 由 Tauri 内部持有，进程 `exit(0)` 时资源回收顺序不可控；
+/// 一旦没走到 `Shell_NotifyIcon(NIM_DELETE)`，Windows 通知区会把这个图标**留在原地**，
+/// 直到鼠标划过通知区、或展开「显示隐藏的图标」面板触发 shell 重绘才消失 ——
+/// 用户看到的就是「程序早关了，托盘里还挂着一个死图标」。
+fn teardown_tray(app: &tauri::AppHandle) {
+    let Some(state) = app.try_state::<AppState>() else { return };
+    let tray = state.tray.lock().take();
+    if let Some(tray) = tray {
+        // 先置不可见再 drop：两步都做，覆盖不同 Windows 版本的刷新时机
+        let _ = tray.set_visible(false);
+        drop(tray);
+    }
+}
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
     use tauri::tray::TrayIconBuilder;
@@ -109,6 +190,8 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let m = |id: &str, label: &str| MenuItem::with_id(app, id, label, true, None::<&str>);
 
     let show_item = m("show", "显示 / 隐藏主窗口")?;
+    // 状态行：禁用项当标签用，文案由 apply_tray_watch_state 更新
+    let status_item = MenuItem::with_id(app, "watch-status", "○ 未监听", false, None::<&str>)?;
     let scan_item = m("scan", "扫描当前目录")?;
     let refresh_item = m("refresh", "刷新（USN 快路径）")?;
     let snapshot_item = m("snapshot", "保存当前目录快照")?;
@@ -129,6 +212,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         app,
         &[
             &show_item,
+            &status_item,
             &PredefinedMenuItem::separator(app)?,
             &scan_item,
             &refresh_item,
@@ -160,7 +244,10 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .show_menu_on_left_click(true)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => toggle_main_window(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                teardown_tray(app);
+                app.exit(0);
+            }
             "data-dir" => {
                 // 诊断日志与缓存同在 ~/.flashdir，取它的父目录最省事且只有一处真相
                 let log = flashdir::diag::log_path();
@@ -182,6 +269,11 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
 
     let state = app.state::<AppState>();
     *state.tray.lock() = Some(tray);
+    *state.tray_status.lock() = Some(status_item);
+    // 启动时按上次状态刷新一次（重启后仍在监听的情况由界面稍后回报）
+    let (watching, path) = state.tray_watch.lock().clone();
+    drop(state);
+    apply_tray_watch_state(app, watching, path.as_deref());
     Ok(())
 }
 
@@ -368,6 +460,10 @@ HTTP 地址（可写进支持 url 的 Host）: {}
 
     let _ = flashdir::disk_cache::DiskCache::instance();
 
+// 自动重建需要 AppHandle（refresh 要 emit 进度事件），线程在 setup 之后才启动，
+// 所以这里用一个 OnceLock 把 handle 传进去。
+static USN_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
 // USN 增量同步线程：索引是"构建那一刻"的快照，靠这里把之后新建/改名/删除的
 // 文件补进来（否则新建文件搜不到，只能手动重建索引）。
 // 间隔可用 FLASHDIR_USN_SYNC_SECS 覆盖（默认 300s，最小 5s），便于自测与调优。
@@ -388,6 +484,23 @@ HTTP 地址（可写进支持 url 的 Host）: {}
                 if report.applied > 0 || !report.stale.is_empty() {
                     flashdir::diag::log_line(&format!("[USN] {}", report.summary()));
                 }
+                // USN 增量窗口失效 => 索引会永久停在构建那一刻（新建文件搜不到）。
+                // 旧实现只在界面提示「建议重建」，用户不点就一直陈旧；这里直接自愈。
+                // 注意判据用的是**持久化的** stale 标记（meta.usn.stale_drives），而不是本次
+                // report.stale：一旦检查点被重置，后续同步往往不会再报一次
+                // 「窗口失效」，只看 report 会永远等不到自动重建。
+                if idx.should_auto_rebuild() {
+                    if let Some(app) = USN_APP_HANDLE.get() {
+                        flashdir::diag::log_line("[Index] 增量窗口失效且索引偏旧，开始自动重建索引");
+                        idx.mark_auto_rebuild();
+                        match tauri::async_runtime::block_on(commands::global_search_refresh(
+                            app.clone(),
+                        )) {
+                            Ok(()) => flashdir::diag::log_line("[Index] 自动重建完成"),
+                            Err(e) => flashdir::diag::log_line(&format!("[Index] 自动重建失败: {e}")),
+                        }
+                    }
+                }
             }
             std::thread::sleep(std::time::Duration::from_secs(interval));
         }
@@ -401,23 +514,60 @@ HTTP 地址（可写进支持 url 的 Host）: {}
         .manage(AppState {
             history: Mutex::new(commands::load_history_from_file_sync()),
             tray: Mutex::new(None),
+            tray_status: Mutex::new(None),
+            tray_watch: Mutex::new((false, None)),
         })
         .setup(|app| {
             let app_handle = app.handle().clone();
+            // 供后台 USN 线程在需要自动重建索引时取用
+            let _ = USN_APP_HANDLE.set(app_handle.clone());
 
             // 小屏 / 高 DPI / 云桌面场景：默认窗口可能比工作区还高，
             // 导致窗口底部（洞察坞内容、状态栏）落在屏幕外。启动时收敛到工作区内。
             if let Some(win) = app_handle.get_webview_window("main") {
                 clamp_window_to_work_area(&win);
+                // 显式设置窗口图标。
+                //
+                // 只靠 exe 内嵌图标是不够的：Windows 的图标缓存按**路径**记，
+                // 同一个 flashdir.exe 重新编译后，资源管理器/任务栏仍然拿旧缓存显示，
+                // 只有改文件名或清缓存才刷新。运行时 `set_icon` 走的是 WM_SETICON，
+                // 任务栏按钮、标题栏、Alt+Tab 立刻用新图标，不受 exe 资源缓存影响。
+                match tauri::image::Image::from_bytes(include_bytes!("../icons/128x128.png")) {
+                    Ok(icon) => match win.set_icon(icon) {
+                        Ok(()) => flashdir::diag::log_line("[Icon] 窗口图标已设置（128px）"),
+                        Err(e) => flashdir::diag::log_line(&format!("[Icon] set_icon 失败: {e}")),
+                    },
+                    Err(e) => flashdir::diag::log_line(&format!("[Icon] 解码 icons/128x128.png 失败: {e}")),
+                }
             }
 
-            // 关闭主窗口 = 最小化到系统托盘
+            // 关闭主窗口的策略：询问 / 最小化到托盘 / 直接退出（偏好由 Rust 侧持有，见 ui_prefs）
             if let Some(main_window) = app_handle.get_webview_window("main") {
                 let main_window_for_event = main_window.clone();
+                let app_for_close = app_handle.clone();
                 main_window.on_window_event(move |event| {
                     if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = main_window_for_event.hide();
+                        match ui_prefs::close_action() {
+                            // 直接退出：不拦，交回默认流程；显式 exit 以免托盘让进程悬着
+                            ui_prefs::CloseAction::Quit => {
+                                // 先摘掉托盘图标再退出：否则通知区会留下一个需要划一下才消失的幽灵图标
+                                teardown_tray(&app_for_close);
+                                app_for_close.exit(0);
+                            }
+                            // 最小化到托盘
+                            ui_prefs::CloseAction::Tray => {
+                                api.prevent_close();
+                                let _ = main_window_for_event.hide();
+                            }
+                            // 询问：先拦住关闭，把窗口拉回前台让界面弹选择框
+                            ui_prefs::CloseAction::Ask => {
+                                api.prevent_close();
+                                let _ = main_window_for_event.show();
+                                let _ = main_window_for_event.unminimize();
+                                let _ = main_window_for_event.set_focus();
+                                let _ = main_window_for_event.emit("close-requested", ());
+                            }
+                        }
                     }
                 });
             }
@@ -592,7 +742,22 @@ HTTP 地址（可写进支持 url 的 Host）: {}
             commands::global_search_refresh,
             commands::global_search_sync_now,
             commands::global_search_add_scan_from_cache,
+            commands::get_ui_prefs,
+            commands::set_close_action,
+            commands::set_tray_watch_indicator,
+            commands::get_autostart,
+            commands::set_autostart,
+            commands::tray_set_watch_state,
+            commands::global_search_cancel_build,
+            commands::quit_app,
+            commands::hide_to_tray,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // 兜底：任何退出路径都在这里再摘一次托盘图标（teardown 是幂等的，重复调用无害）
+            if let tauri::RunEvent::Exit = event {
+                teardown_tray(app);
+            }
+        });
 }
